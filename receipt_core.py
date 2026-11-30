@@ -99,9 +99,19 @@ def clean_name(s):
     return re.sub(r"\s+", " ", s)
 
 
+def _bx(*toks):
+    """กรอบ (x, y, w, h) พิกัด 0-1 ที่ครอบ token ทั้งหมด ใช้วาดบนภาพตัวอย่างใน GUI"""
+    x0 = min(t["x"] for t in toks); y0 = min(t["y"] for t in toks)
+    x1 = max(t["x"] + t["w"] for t in toks); y1 = max(t["y"] + t["h"] for t in toks)
+    return (float(x0), float(y0), float(x1 - x0), float(y1 - y0))
+
+
 def parse_page(tokens):
+    """คืน dict ของแต่ละช่อง + "_boxes" = ตำแหน่งบนหน้า (ใช้แสดงผล ไม่ถูกเขียนลง Excel)"""
     toks = sorted(tokens, key=lambda t: (t["y"], t["x"]))
     res = {"delivery_date": "", "receipt_date": "", "doc_no": "", "payer": "", "amount": None}
+    boxes = {}
+    res["_boxes"] = boxes
 
     # เลขที่ (เลขฝั่งซ้ายของใบเสร็จ เช่น 69/1/00325) แก้ตัวอักษรที่ OCR อ่านเพี้ยน G->6, O->0
     for t in toks:
@@ -110,6 +120,7 @@ def parse_page(tokens):
             if m:
                 yy = m.group(1).translate(str.maketrans("GgOoIl", "690011"))
                 res["doc_no"] = f"{yy}/{m.group(2)}/{m.group(3)}"
+                boxes["doc_no"] = _bx(t)
                 break
 
     # วันที่: ใบส่งของอยู่บน, ใบเสร็จรับเงินอยู่ล่าง (ฝั่งขวา)
@@ -118,20 +129,26 @@ def parse_page(tokens):
         if t["x"] > 0.5 and t["y"] < 0.4:
             m = DATE_RE.search(t["text"])
             if m:
-                dates.append(f"{int(m.group(1))}-{fix_month(m.group(2))}-{m.group(3)}")
+                dates.append((f"{int(m.group(1))}-{fix_month(m.group(2))}-{m.group(3)}", t))
     if dates:
-        res["delivery_date"] = dates[0]
+        res["delivery_date"] = dates[0][0]
+        boxes["delivery_date"] = _bx(dates[0][1])
     if len(dates) > 1:
-        res["receipt_date"] = dates[1]
+        res["receipt_date"] = dates[1][0]
+        boxes["receipt_date"] = _bx(dates[1][1])
 
     # ได้รับเงินจาก
     for t in toks:
         if "ได้รับเงินจาก" in t["text"]:
             name = t["text"].split("ได้รับเงินจาก", 1)[1]
+            used = [t]
             if not clean_name(name):
                 same = [u for u in toks if u is not t and abs(u["y"] - t["y"]) < 0.015 and u["x"] > t["x"] + t["w"] - 0.02]
                 name = " ".join(u["text"] for u in sorted(same, key=lambda u: u["x"]))
+                used = same or used
             res["payer"] = clean_name(name)
+            if res["payer"]:
+                boxes["payer"] = _bx(*used)
             break
 
     # จำนวนเงิน: ตัวเลขในแถวเดียวกับ "จำนวนเงิน" ก่อนคำว่า บาท
@@ -142,6 +159,7 @@ def parse_page(tokens):
         txt = t["text"].replace(" ", "")
         if AMOUNT_RE.match(txt):
             res["amount"] = float(txt.replace(",", ""))
+            boxes["amount"] = _bx(t)
             break
     return res
 
@@ -163,7 +181,10 @@ def write_excel(rows, path):
     amount_col = 2 + [k for k, _ in FIELDS].index("amount") + 1
     for page, r in rows:
         missing = [h for k, h in FIELDS if r[k] in ("", None)]
-        ws.append([r.get("file", ""), page] + [r[k] for k, _ in FIELDS] + [("ไม่พบ: " + ", ".join(missing)) if missing else ""])
+        notes = [("ไม่พบ: " + ", ".join(missing))] if missing else []
+        if r.get("_edited"):
+            notes.append("แก้ไขด้วยมือ")
+        ws.append([r.get("file", ""), page] + [r[k] for k, _ in FIELDS] + [" / ".join(notes)])
         rr = ws.max_row
         for j, (k, _) in enumerate(FIELDS, start=3):
             if r[k] in ("", None):
