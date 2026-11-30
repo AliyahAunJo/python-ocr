@@ -4,13 +4,14 @@
 ขวา  : ตารางข้อมูลทุกหน้า + ฟอร์มแก้ไขหน้าที่เลือก
 ตรวจสอบ/แก้ไขให้เรียบร้อยแล้วค่อยกด "Export Excel"
 """
-import copy
+import json
 import os
 import queue
 import subprocess
 import sys
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -33,6 +34,12 @@ FIELD_KEYS = [k for k, _ in core.FIELDS]
 LABELS = dict(core.FIELDS)
 COLORS = {"delivery_date": "#e67e22", "receipt_date": "#8e44ad", "doc_no": "#2471a3",
           "payer": "#1e8449", "amount": "#c0392b"}
+# สีพื้นแถว (สลับสีคู่/คี่) และแถบสีตอนเอาเมาส์ชี้
+ROW_BG = {"normal": ("#ffffff", "#eef3fa"), "warn": ("#fff2cc", "#ffe8a3"),
+          "edited": ("#e2f0d9", "#d0e6c1"), "pending": ("#ffffff", "#f4f4f4")}
+HOVER_BG = "#bcd7f5"
+FONT_MIN, FONT_MAX = 8, 22
+SETTINGS = Path(os.environ.get("APPDATA") or Path.home()) / "ReceiptOCR" / "settings.json"
 PLACEHOLDER = "ลากไฟล์ PDF มาวางที่นี่\nหรือกดปุ่ม \"เปิด PDF\"" if HAS_DND else "กดปุ่ม \"เปิด PDF\" เพื่อเริ่ม"
 
 
@@ -43,13 +50,18 @@ def fmt(key, value):
     return f"{value:,.2f}" if key == "amount" else str(value)
 
 
-def _open(path):
+def _open(path, select=False):
+    """เปิดไฟล์ด้วยโปรแกรมที่ตั้งไว้ (Excel) ; select=True เปิด Explorer และเลือกไฟล์นั้นให้"""
+    path = os.path.normpath(os.path.abspath(path))
     if sys.platform.startswith("win"):
-        os.startfile(path)  # noqa
+        if select:
+            subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            os.startfile(path)  # noqa
     elif sys.platform == "darwin":
-        subprocess.run(["open", path])
+        subprocess.run(["open", "-R", path] if select else ["open", path])
     else:
-        subprocess.run(["xdg-open", path])
+        subprocess.run(["xdg-open", os.path.dirname(path) if select else path])
 
 
 class App(Root):
@@ -59,10 +71,16 @@ class App(Root):
         self.geometry("1400x840")
         self.minsize(1100, 640)
         self.option_add("*Font", (FONT, 10))
-        style = ttk.Style(self)
-        style.configure("Treeview", font=(FONT, 10), rowheight=24)
-        style.configure("Treeview.Heading", font=(FONT, 10, "bold"))
-        style.configure("Big.TButton", font=(FONT, 11, "bold"), padding=(10, 4))
+        size = self._load_settings().get("font_size", 10)
+        self.font_size = size if isinstance(size, int) and FONT_MIN <= size <= FONT_MAX else 10
+        # ฟอนต์ของข้อมูลที่อ่านได้ (ตาราง + ฟอร์ม) ปรับขนาดได้ด้วยปุ่ม A− / A+
+        self.data_font = tkfont.Font(self, family=FONT, size=self.font_size)
+        self.head_font = tkfont.Font(self, family=FONT, size=self.font_size, weight="bold")
+        self.entry_font = tkfont.Font(self, family=FONT, size=self.font_size + 1)
+        self.style = ttk.Style(self)
+        self.style.configure("Big.TButton", font=(FONT, 11, "bold"), padding=(10, 4))
+        self._apply_font_size()
+        self._hover = None
 
         self.q = queue.Queue()
         self.items = {}          # iid -> {"file", "path", "page", "img", "r", "orig"}
@@ -97,12 +115,9 @@ class App(Root):
         self.btn_export = ttk.Button(bar, text="💾 Export Excel", style="Big.TButton",
                                      command=self.export, state="disabled")
         self.btn_export.pack(side="left")
-        self.btn_xlsx = ttk.Button(bar, text="เปิดไฟล์ Excel", command=lambda: self.last_xlsx and _open(self.last_xlsx),
-                                   state="disabled")
+        self.btn_xlsx = ttk.Button(bar, text="📄 เปิดไฟล์ Excel", command=self.open_xlsx, state="disabled")
         self.btn_xlsx.pack(side="left", padx=(6, 0))
-        self.btn_folder = ttk.Button(bar, text="เปิดโฟลเดอร์",
-                                     command=lambda: self.last_xlsx and _open(str(Path(self.last_xlsx).parent)),
-                                     state="disabled")
+        self.btn_folder = ttk.Button(bar, text="📁 เปิดโฟลเดอร์", command=self.open_folder, state="disabled")
         self.btn_folder.pack(side="left", padx=(6, 0))
         self.status = tk.StringVar(value="พร้อมใช้งาน")
         ttk.Label(bar, textvariable=self.status, foreground="#1f4e78").pack(side="right")
@@ -119,6 +134,8 @@ class App(Root):
         self._build_right(right)
 
         for key, fn in (("<Control-o>", self.choose), ("<Control-s>", self.export),
+                        ("<Control-equal>", lambda: self.change_font(1)), ("<Control-plus>", lambda: self.change_font(1)),
+                        ("<Control-minus>", lambda: self.change_font(-1)),
                         ("<Prior>", lambda: self.step(-1)), ("<Next>", lambda: self.step(1))):
             self.bind(key, lambda e, fn=fn: (fn(), "break")[1])
         if HAS_DND:
@@ -163,8 +180,15 @@ class App(Root):
                      font=(FONT, 9, "bold")).pack(side="left", padx=2)
 
     def _build_right(self, right):
-        ttk.Label(right, text="ข้อมูลที่อ่านได้ — คลิกแถวเพื่อดูภาพและแก้ไข",
-                  font=(FONT, 11, "bold")).pack(anchor="w")
+        head = ttk.Frame(right)
+        head.pack(fill="x")
+        ttk.Label(head, text="ข้อมูลที่อ่านได้ — คลิกแถวเพื่อดูภาพและแก้ไข",
+                  font=(FONT, 11, "bold")).pack(side="left")
+        ttk.Button(head, text="A+", width=4, command=lambda: self.change_font(1)).pack(side="right")
+        self.font_lbl = tk.StringVar(value=str(self.font_size))
+        ttk.Label(head, textvariable=self.font_lbl, width=3, anchor="center").pack(side="right")
+        ttk.Button(head, text="A−", width=4, command=lambda: self.change_font(-1)).pack(side="right")
+        ttk.Label(head, text="ขนาดตัวอักษร:").pack(side="right", padx=(0, 4))
         tbox = ttk.Frame(right)
         tbox.pack(fill="both", expand=True, pady=(4, 6))
         cols = ["file", "page"] + FIELD_KEYS + ["state"]
@@ -176,9 +200,13 @@ class App(Root):
             text, width, anchor = heads[c]
             self.tree.heading(c, text=text or LABELS[c])
             self.tree.column(c, width=width, minwidth=40, anchor=anchor, stretch=c in ("payer", "file"))
-        self.tree.tag_configure("pending", foreground="#888888")
-        self.tree.tag_configure("warn", background="#fff2cc")
-        self.tree.tag_configure("edited", background="#e2f0d9")
+        for kind, (even, odd) in ROW_BG.items():
+            self.tree.tag_configure(f"{kind}0", background=even)
+            self.tree.tag_configure(f"{kind}1", background=odd)
+        self.tree.tag_configure("grey", foreground="#888888")
+        self.tree.tag_configure("hover", background=HOVER_BG)
+        self.tree.bind("<Motion>", self._on_tree_motion)
+        self.tree.bind("<Leave>", lambda e: self._set_hover(None))
         vs = ttk.Scrollbar(tbox, orient="vertical", command=self.tree.yview)
         hs = ttk.Scrollbar(tbox, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -194,16 +222,16 @@ class App(Root):
         self.vars, self.entries = {}, {}
         for i, k in enumerate(FIELD_KEYS):
             tk.Label(form, bg=COLORS[k], width=2).grid(row=i, column=0, sticky="ns", pady=3)
-            ttk.Label(form, text=LABELS[k]).grid(row=i, column=1, sticky="w", padx=(6, 10))
+            ttk.Label(form, text=LABELS[k], font=self.data_font).grid(row=i, column=1, sticky="w", padx=(6, 10))
             v = tk.StringVar()
-            e = ttk.Entry(form, textvariable=v, font=(FONT, 11))
+            e = ttk.Entry(form, textvariable=v, font=self.entry_font)
             e.grid(row=i, column=2, sticky="ew", pady=3)
             e.bind("<Return>", lambda ev: self.save())
             e.bind("<FocusIn>", lambda ev, k=k: self._on_field_focus(k))
             self.vars[k], self.entries[k] = v, e
         form.columnconfigure(2, weight=1)
         self.info = tk.StringVar(value="")
-        ttk.Label(form, textvariable=self.info, foreground="#555555").grid(
+        ttk.Label(form, textvariable=self.info, foreground="#555555", font=self.data_font).grid(
             row=len(FIELD_KEYS), column=0, columnspan=3, sticky="w", pady=(6, 4))
         btns = ttk.Frame(form)
         btns.grid(row=len(FIELD_KEYS) + 1, column=0, columnspan=3, sticky="ew")
@@ -244,7 +272,8 @@ class App(Root):
         self.tree.delete(*self.tree.get_children())
         self.cur, self.focus_field, self.form_loaded = None, None, {}
         self._img_cache = (None, None, None)
-        self.dirty, self.last_xlsx = False, None
+        self.dirty, self.last_xlsx, self._hover = False, None, None
+        self.btn_xlsx.config(text="📄 เปิดไฟล์ Excel")
         self._load_form(None)
         self.render_canvas()
         self.busy, self.cancel = True, False
@@ -311,8 +340,8 @@ class App(Root):
                 elif kind == "preview":
                     _, iid, path, page, img = m
                     self.items[iid] = {"file": Path(path).name, "path": path, "page": page,
-                                       "img": img, "r": None, "orig": None}
-                    self.tree.insert("", "end", iid=iid, values=self._row_values(iid), tags=("pending",))
+                                       "img": img, "r": None, "orig": None, "idx": len(self.items)}
+                    self.tree.insert("", "end", iid=iid, values=self._row_values(iid), tags=self._row_tags(iid))
                     if self.cur is None:
                         self.select(iid)
                 elif kind == "result":
@@ -368,17 +397,62 @@ class App(Root):
             state = "✔ ครบ"
         return [it["file"], it["page"]] + [fmt(k, r[k]) for k in FIELD_KEYS] + [state]
 
-    def _refresh_row(self, iid):
-        r = self.items[iid]["r"]
+    def _row_tags(self, iid):
+        """แต่ละแถวมีสีพื้นแค่ tag เดียว: สถานะ + คู่/คี่ (หรือ hover ถ้าเมาส์ชี้อยู่)"""
+        it = self.items[iid]
+        r = it["r"]
         if r is None:
-            tags = ("pending",)
+            kind = "pending"
         elif self._missing(r):
-            tags = ("warn",)
+            kind = "warn"
         elif r.get("_edited"):
-            tags = ("edited",)
+            kind = "edited"
         else:
-            tags = ()
-        self.tree.item(iid, values=self._row_values(iid), tags=tags)
+            kind = "normal"
+        bg = "hover" if iid == self._hover else f"{kind}{it['idx'] % 2}"
+        return (bg, "grey") if kind == "pending" else (bg,)
+
+    def _refresh_row(self, iid):
+        self.tree.item(iid, values=self._row_values(iid), tags=self._row_tags(iid))
+
+    def _on_tree_motion(self, e):
+        self._set_hover(self.tree.identify_row(e.y) or None)
+
+    def _set_hover(self, iid):
+        if iid == self._hover:
+            return
+        old, self._hover = self._hover, iid
+        for x in (old, iid):
+            if x and self.tree.exists(x):
+                self.tree.item(x, tags=self._row_tags(x))
+
+    # ================= ขนาดตัวอักษร =================
+    def _apply_font_size(self):
+        fs = self.font_size
+        self.data_font.configure(size=fs)
+        self.head_font.configure(size=fs)
+        self.entry_font.configure(size=fs + 1)
+        self.style.configure("Treeview", font=self.data_font, rowheight=self.data_font.metrics("linespace") + 10)
+        self.style.configure("Treeview.Heading", font=self.head_font)
+
+    def change_font(self, delta):
+        self.font_size = max(FONT_MIN, min(FONT_MAX, self.font_size + delta))
+        self.font_lbl.set(str(self.font_size))
+        self._apply_font_size()
+        self._save_settings()
+
+    def _load_settings(self):
+        try:
+            return json.loads(SETTINGS.read_text(encoding="utf8"))
+        except Exception:  # noqa  ไม่มีไฟล์/อ่านไม่ได้ -> ใช้ค่าเริ่มต้น
+            return {}
+
+    def _save_settings(self):
+        try:
+            SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS.write_text(json.dumps({"font_size": self.font_size}), encoding="utf8")
+        except Exception:  # noqa  บันทึกไม่ได้ก็ใช้งานต่อได้
+            pass
 
     def select(self, iid):
         self.tree.selection_set(iid)
@@ -573,16 +647,36 @@ class App(Root):
         except Exception as e:  # noqa
             messagebox.showerror("บันทึกไม่ได้", str(e))
             return
-        self.last_xlsx, self.dirty = path, False
-        self.btn_xlsx.config(state="normal")
+        self.last_xlsx, self.dirty = os.path.normpath(os.path.abspath(path)), False
+        name = Path(self.last_xlsx).name
+        self.btn_xlsx.config(state="normal", text="📄 เปิด " + (name if len(name) <= 32 else name[:29] + "…"))
         self.btn_folder.config(state="normal")
         skipped = len(self.items) - len(rows)
         msg = f"Export แล้ว {len(rows)} หน้า → {Path(path).name}"
         if skipped:
             msg += f" (ข้ามหน้าที่ยังไม่ได้ OCR {skipped} หน้า)"
         self.status.set(msg)
-        if messagebox.askyesno("Export สำเร็จ", msg + "\n\nเปิดไฟล์ Excel เลยหรือไม่?"):
-            _open(path)
+        if messagebox.askyesno("Export สำเร็จ", msg + f"\n\n{self.last_xlsx}\n\nเปิดไฟล์ Excel เลยหรือไม่?"):
+            self.open_xlsx()
+
+    def open_xlsx(self):
+        """เปิดไฟล์ Excel ที่ export ล่าสุด (ไฟล์เดียวกับที่บันทึกไว้)"""
+        self._open_result(select=False)
+
+    def open_folder(self):
+        """เปิดโฟลเดอร์และเลือกไฟล์ Excel ที่ export ล่าสุดให้"""
+        self._open_result(select=True)
+
+    def _open_result(self, select):
+        if not self.last_xlsx:
+            return
+        if not os.path.exists(self.last_xlsx):
+            messagebox.showerror("ไม่พบไฟล์", f"ไม่พบไฟล์ที่ export ไว้:\n{self.last_xlsx}\n(อาจถูกย้ายหรือลบ)")
+            return
+        try:
+            _open(self.last_xlsx, select=select)
+        except Exception as e:  # noqa
+            messagebox.showerror("เปิดไฟล์ไม่ได้", f"{self.last_xlsx}\n\n{e}")
 
     def on_close(self):
         if self.busy and not messagebox.askyesno("กำลัง OCR", "กำลัง OCR อยู่ ต้องการปิดโปรแกรมหรือไม่?"):
