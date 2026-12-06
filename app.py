@@ -34,11 +34,22 @@ FONT = "Tahoma" if sys.platform.startswith("win") else "Helvetica"
 PREVIEW_DPI = 110          # ความละเอียดภาพตัวอย่างฝั่งซ้าย (OCR ใช้ 200 dpi แยกต่างหาก)
 CUSTOM_COLORS = ["#d81b60", "#00897b", "#5e35b1", "#6d4c41", "#546e7a", "#c0ca33", "#039be5", "#f4511e"]
 # สีพื้นแถว (สลับสีคู่/คี่) และแถบสีตอนเอาเมาส์ชี้
-ROW_BG = {"normal": ("#ffffff", "#eef3fa"), "warn": ("#fff2cc", "#ffe8a3"),
-          "edited": ("#e2f0d9", "#d0e6c1"), "pending": ("#ffffff", "#f4f4f4")}
-HOVER_BG = "#bcd7f5"
-SELECT_ROW_BG = "#cfe3f7"
+ROW_BG = {"normal": ("#ffffff", "#f5f8fc"), "warn": ("#fff7e0", "#fdf0c8"),
+          "edited": ("#e9f7ef", "#dcf1e4"), "pending": ("#ffffff", "#f7f7f9")}
+HOVER_BG = "#dbe8fd"
+# โทนสีของแอป: พื้นเทาอ่อน + การ์ดขาว + น้ำเงินเป็นสีหลัก
+C = {"bg": "#eef1f6", "card": "#ffffff", "border": "#dde3ec", "text": "#1f2937", "muted": "#6b7280",
+     "header": "#1e3a5f", "step": "#9fc3ff", "primary": "#2563eb", "primary_dark": "#1d4ed8",
+     "success": "#16a34a", "success_dark": "#15803d", "danger": "#c62828", "danger_bg": "#fdecec",
+     "danger_hover": "#f9d4d4", "btn": "#f1f4f9", "btn_hover": "#e3e9f2", "disabled": "#a3aab8",
+     "track": "#e5e9f0", "head_bg": "#eaf0f8", "canvas": "#dfe4ec", "draw": "#c2410c", "draw_bg": "#fff1e6",
+     "draw_hover": "#ffe1cc"}
+SELECT_ROW_BG = C["primary"]
+UI = 10 if sys.platform.startswith("win") else 12      # ขนาดฟอนต์ส่วนควบคุม (mac แสดงเล็กกว่า จึงใหญ่ขึ้น)
+FONT_CHOICES = ["Leelawadee UI", "Sukhumvit Set", "Thonburi", "Tahoma", "Segoe UI", "Helvetica"]
 FONT_MIN, FONT_MAX = 8, 22
+KIND_LABEL = dict(core.KINDS)                 # ชนิดข้อมูลของช่อง -> ชื่อที่แสดง
+KIND_BY_LABEL = {v: k for k, v in core.KINDS}
 MIN_DRAG = 8               # ลากสั้นกว่านี้ (พิกเซล) ถือว่าคลิก ไม่สร้างช่อง
 DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "ReceiptOCR"
 SETTINGS = DATA_DIR / "settings.json"
@@ -64,17 +75,16 @@ class App(Root):
     def __init__(self):
         super().__init__()
         self.title(f"ดึงข้อมูลจาก PDF ด้วยการกวาดพื้นที่ → ตรวจสอบ → Excel  ({APP_VERSION})")
-        self.geometry("1440x860")
+        self.geometry("1480x900")
         self.minsize(1100, 680)
-        self.option_add("*Font", (FONT, 10))
+        self.style = ttk.Style(self)
+        self._setup_theme()
         size = self._load_settings().get("font_size", 10)
         self.font_size = size if isinstance(size, int) and FONT_MIN <= size <= FONT_MAX else 10
         # ฟอนต์ของข้อมูลที่อ่านได้ (ตาราง + ฟอร์ม) ปรับขนาดได้ด้วยปุ่ม A− / A+
         self.data_font = tkfont.Font(self, family=FONT, size=self.font_size)
         self.head_font = tkfont.Font(self, family=FONT, size=self.font_size, weight="bold")
         self.entry_font = tkfont.Font(self, family=FONT, size=self.font_size + 1)
-        self.style = ttk.Style(self)
-        self.style.configure("Big.TButton", font=(FONT, 11, "bold"), padding=(10, 4))
         self._apply_font_size()
         self._hover = None
 
@@ -96,7 +106,7 @@ class App(Root):
         # --- ช่องที่กำหนดเอง (ตัวกรองที่ผู้ใช้กวาดพื้นที่) ---
         self.custom = self._load_filters()   # [{"id","title","box":[x,y,w,h],"color"}]
         self.sel_custom = None
-        self.title_w = 20       # ความกว้างช่องหัวข้อ (ตัวอักษร) ใช้เท่ากันทุกช่อง ลากปรับได้
+        self.title_w = 18       # ความกว้างช่องหัวข้อ (ตัวอักษร) ใช้เท่ากันทุกช่อง ลากปรับได้
         self._grip0 = (0, 20)
         self.filters_dirty = False
         self.draw_target = None  # id ของช่องที่กำลัง "กวาดพื้นที่ใหม่"
@@ -111,31 +121,141 @@ class App(Root):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll)
         self.after(150, self.render_canvas)
+        self.after(200, lambda: self.rpane.sashpos(0, int(self.rpane.winfo_height() * 0.42)))
+
+    # ================= ธีม / สี / ฟอนต์ =================
+    def _setup_theme(self):
+        global FONT
+        fams = set(tkfont.families(self))
+        FONT = next((f for f in FONT_CHOICES if f in fams), FONT)
+        self.option_add("*Font", (FONT, UI))
+        self.configure(bg=C["bg"])
+        st = self.style
+        try:
+            st.theme_use("clam")            # ธีมเดียวกันทั้ง Windows / mac ปรับสีได้ครบ
+        except tk.TclError:
+            pass
+        st.configure(".", background=C["bg"], foreground=C["text"], font=(FONT, UI), bordercolor=C["border"],
+                     lightcolor=C["card"], darkcolor=C["border"], troughcolor=C["track"], focuscolor=C["primary"])
+        st.configure("TFrame", background=C["bg"])
+        st.configure("Card.TFrame", background=C["card"])
+        st.configure("TLabel", background=C["bg"])
+        st.configure("Card.TLabel", background=C["card"])
+        st.configure("Title.TLabel", background=C["card"], font=(FONT, UI+2, "bold"), foreground=C["text"])
+        st.configure("Muted.TLabel", background=C["card"], foreground=C["muted"], font=(FONT, UI-1))
+        st.configure("State.TLabel", background=C["card"], foreground=C["primary"], font=(FONT, UI, "bold"))
+        st.configure("Info.TLabel", background=C["card"], foreground=C["text"], font=(FONT, UI))
+        st.configure("Status.TLabel", background=C["card"], foreground=C["text"], font=(FONT, UI))
+        # ปุ่ม: ปกติ (เทาอ่อน) / หลัก (น้ำเงิน) / สำเร็จ (เขียว) / อันตราย (แดงอ่อน)
+        st.configure("TButton", padding=(12, 6), background=C["btn"], foreground=C["text"], relief="flat",
+                     borderwidth=1, bordercolor=C["border"], font=(FONT, UI))
+        st.map("TButton", background=[("disabled", C["btn"]), ("pressed", C["btn_hover"]), ("active", C["btn_hover"])],
+               foreground=[("disabled", C["disabled"])])
+        for name, bg, hover, fg in (("Primary", C["primary"], C["primary_dark"], "white"),
+                                    ("Success", C["success"], C["success_dark"], "white"),
+                                    ("Danger", C["danger_bg"], C["danger_hover"], C["danger"])):
+            st.configure(f"{name}.TButton", background=bg, foreground=fg, bordercolor=bg,
+                         font=(FONT, UI, "bold"), padding=(14, 7))
+            st.map(f"{name}.TButton", background=[("disabled", C["btn"]), ("pressed", hover), ("active", hover)],
+                   foreground=[("disabled", C["disabled"])], bordercolor=[("disabled", C["border"])])
+        st.configure("Small.TButton", padding=(8, 3))
+        # ปุ่มเปิด/ปิดโหมดกวาดพื้นที่ (ส้ม = กำลังกวาด)
+        st.configure("Draw.Toolbutton", background=C["draw_bg"], foreground=C["draw"], padding=(14, 7),
+                     font=(FONT, UI, "bold"), relief="flat", bordercolor=C["draw"])
+        st.map("Draw.Toolbutton", background=[("selected", C["draw"]), ("active", C["draw_hover"])],
+               foreground=[("selected", "white")])
+        st.configure("Label.Toolbutton", background=C["btn"], foreground=C["muted"], padding=(12, 7),
+                     font=(FONT, UI), relief="flat", bordercolor=C["border"])
+        st.map("Label.Toolbutton", background=[("selected", C["head_bg"]), ("active", C["btn_hover"])],
+               foreground=[("selected", C["primary"])])
+        st.configure("TEntry", padding=(6, 4), fieldbackground="white", bordercolor=C["border"],
+                     lightcolor=C["border"])
+        st.map("TEntry", bordercolor=[("focus", C["primary"])], lightcolor=[("focus", C["primary"])],
+               fieldbackground=[("disabled", C["bg"])])
+        st.configure("TCombobox", padding=(6, 3), fieldbackground="white", arrowsize=14)
+        st.map("TCombobox", fieldbackground=[("readonly", "white")], bordercolor=[("focus", C["primary"])])
+        st.configure("Treeview", background="white", fieldbackground="white", foreground=C["text"],
+                     bordercolor=C["border"], borderwidth=0)
+        st.map("Treeview", background=[("selected", C["primary"])], foreground=[("selected", "white")])
+        st.configure("Treeview.Heading", background=C["head_bg"], foreground=C["text"], relief="flat",
+                     padding=(6, 6), bordercolor=C["border"])
+        st.map("Treeview.Heading", background=[("active", C["btn_hover"])])
+        st.configure("Horizontal.TProgressbar", background=C["primary"], troughcolor=C["track"],
+                     bordercolor=C["track"], lightcolor=C["primary"], darkcolor=C["primary"], thickness=6)
+        st.configure("TPanedwindow", background=C["bg"])
+        st.configure("Sash", sashthickness=10, gripcount=0, background=C["bg"])
+        st.configure("TScrollbar", background=C["btn"], troughcolor=C["card"], bordercolor=C["card"],
+                     arrowcolor=C["muted"], relief="flat")
+        st.configure("TSeparator", background=C["border"])
+
+    def _card(self, parent, title=None, subtitle=None):
+        """กล่องพื้นขาวมีเส้นขอบ (การ์ด) คืน (กรอบนอก, พื้นที่ด้านใน)"""
+        outer = tk.Frame(parent, bg=C["card"], highlightthickness=1, highlightbackground=C["border"])
+        body = ttk.Frame(outer, style="Card.TFrame", padding=(14, 10, 14, 12))
+        body.pack(fill="both", expand=True)
+        if title:
+            head = ttk.Frame(body, style="Card.TFrame")
+            head.pack(fill="x", pady=(0, 8))
+            ttk.Label(head, text=title, style="Title.TLabel").pack(side="left")
+            if subtitle:
+                ttk.Label(head, text=subtitle, style="Muted.TLabel").pack(side="left", padx=(10, 0), pady=(3, 0))
+            body.head = head
+        return outer, body
 
     # ================= UI =================
     def _build(self):
+        # ---- หัวแอป: ชื่อ + ขั้นตอนการใช้งาน ----
+        top = tk.Frame(self, bg=C["header"])
+        top.pack(fill="x")
+        tk.Label(top, text="📄  PDF → Excel", bg=C["header"], fg="white",
+                 font=(FONT, UI+6, "bold")).pack(side="left", padx=(18, 6), pady=10)
+        tk.Label(top, text=f" {APP_VERSION} ", bg=C["primary"], fg="white",
+                 font=(FONT, UI-1, "bold")).pack(side="left", pady=10)
+        steps = tk.Frame(top, bg=C["header"])
+        steps.pack(side="right", padx=18)
+        for i, txt in enumerate(("เปิด PDF", "กวาดพื้นที่ + ตั้งหัวข้อ", "ตรวจค่า", "Export Excel"), start=1):
+            tk.Label(steps, text=f" {i} ", bg=C["step"], fg=C["header"], font=(FONT, UI-1, "bold")).pack(side="left")
+            tk.Label(steps, text=f" {txt}", bg=C["header"], fg="#dbe4f3", font=(FONT, UI)).pack(side="left")
+            if i < 4:
+                tk.Label(steps, text="  ›  ", bg=C["header"], fg="#7f93b5", font=(FONT, UI+2)).pack(side="left")
+
         # ---- แถบเครื่องมือ ----
-        bar = ttk.Frame(self, padding=(10, 8, 10, 4))
+        bar_o = tk.Frame(self, bg=C["card"], highlightthickness=1, highlightbackground=C["border"])
+        bar_o.pack(fill="x")
+        bar = ttk.Frame(bar_o, style="Card.TFrame", padding=(14, 8))
         bar.pack(fill="x")
-        self.btn_open = ttk.Button(bar, text="📂 เปิด PDF…", style="Big.TButton", command=self.choose)
+        self.btn_open = ttk.Button(bar, text="📂  เปิด PDF…", style="Primary.TButton", command=self.choose)
         self.btn_open.pack(side="left")
-        self.btn_stop = ttk.Button(bar, text="■ หยุด", command=self.stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=(6, 0))
-        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
-        self.btn_export = ttk.Button(bar, text="💾 Export Excel", style="Big.TButton",
+        self.btn_stop = ttk.Button(bar, text="■  หยุด", command=self.stop, state="disabled")
+        self.btn_stop.pack(side="left", padx=(8, 0))
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=14, pady=2)
+        self.btn_export = ttk.Button(bar, text="💾  Export Excel", style="Success.TButton",
                                      command=self.export, state="disabled")
         self.btn_export.pack(side="left")
-        self.btn_xlsx = ttk.Button(bar, text="📄 เปิดไฟล์ Excel", command=self.open_xlsx, state="disabled")
-        self.btn_xlsx.pack(side="left", padx=(6, 0))
-        self.btn_folder = ttk.Button(bar, text="📁 เปิดโฟลเดอร์", command=self.open_folder, state="disabled")
-        self.btn_folder.pack(side="left", padx=(6, 0))
-        self.status = tk.StringVar(value="พร้อมใช้งาน")
-        ttk.Label(bar, textvariable=self.status, foreground="#1f4e78").pack(side="right")
-        self.progress = ttk.Progressbar(self, mode="determinate")
-        self.progress.pack(fill="x", padx=10)
+        self.btn_xlsx = ttk.Button(bar, text="📄  เปิดไฟล์ Excel", command=self.open_xlsx, state="disabled")
+        self.btn_xlsx.pack(side="left", padx=(8, 0))
+        self.btn_folder = ttk.Button(bar, text="📁  เปิดโฟลเดอร์", command=self.open_folder, state="disabled")
+        self.btn_folder.pack(side="left", padx=(8, 0))
+        fbox = ttk.Frame(bar, style="Card.TFrame")
+        fbox.pack(side="right")
+        ttk.Label(fbox, text="ขนาดตัวอักษร", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Button(fbox, text="A−", width=3, style="Small.TButton", command=lambda: self.change_font(-1)).pack(side="left")
+        self.font_lbl = tk.StringVar(value=str(self.font_size))
+        ttk.Label(fbox, textvariable=self.font_lbl, width=3, anchor="center", style="Card.TLabel").pack(side="left")
+        ttk.Button(fbox, text="A+", width=3, style="Small.TButton", command=lambda: self.change_font(1)).pack(side="left")
+
+        # ---- แถบสถานะด้านล่าง ----
+        sb_o = tk.Frame(self, bg=C["card"], highlightthickness=1, highlightbackground=C["border"])
+        sb_o.pack(side="bottom", fill="x")
+        sb = ttk.Frame(sb_o, style="Card.TFrame", padding=(14, 6))
+        sb.pack(fill="x")
+        self.status = tk.StringVar(value="พร้อมใช้งาน — เริ่มจากกด \"เปิด PDF\" หรือลากไฟล์มาวาง")
+        ttk.Label(sb, textvariable=self.status, style="Status.TLabel").pack(side="left")
+        self.progress = ttk.Progressbar(sb, mode="determinate", length=260)
+        self.progress.pack(side="right")
 
         paned = ttk.Panedwindow(self, orient="horizontal")
-        paned.pack(fill="both", expand=True, padx=10, pady=8)
+        paned.pack(fill="both", expand=True, padx=12, pady=12)
         left = ttk.Frame(paned)
         right = ttk.Frame(paned)
         paned.add(left, weight=3)
@@ -155,29 +275,37 @@ class App(Root):
                 w.dnd_bind("<<Drop>>", self._on_drop)
 
     def _build_left(self, left):
-        nav = ttk.Frame(left)
-        nav.pack(fill="x", pady=(0, 2))
-        ttk.Button(nav, text="◀ หน้าก่อน", command=lambda: self.step(-1)).pack(side="left")
-        ttk.Button(nav, text="หน้าถัดไป ▶", command=lambda: self.step(1)).pack(side="left", padx=(4, 10))
-        self.draw_mode = tk.BooleanVar(value=False)
-        ttk.Checkbutton(nav, text="✚ กวาดพื้นที่เพิ่มช่องข้อมูล", style="Toolbutton", variable=self.draw_mode,
-                        command=self._on_draw_toggle).pack(side="left")
-        ttk.Button(nav, text="พอดีหน้าจอ", command=lambda: self.set_zoom(1.0)).pack(side="right")
-        ttk.Button(nav, text="+", width=3, command=lambda: self.set_zoom(self.zoom * 1.25)).pack(side="right", padx=2)
-        self.zoom_lbl = tk.StringVar(value="100%")
-        ttk.Label(nav, textvariable=self.zoom_lbl, width=6, anchor="center").pack(side="right")
-        ttk.Button(nav, text="−", width=3, command=lambda: self.set_zoom(self.zoom / 1.25)).pack(side="right", padx=2)
-
-        info = ttk.Frame(left)
-        info.pack(fill="x", pady=(0, 4))
+        outer, card = self._card(left, "ภาพเอกสาร", "ลากเมาส์ครอบข้อความเพื่อสร้างช่องข้อมูล")
+        outer.pack(fill="both", expand=True, padx=(0, 6))
         self.page_lbl = tk.StringVar(value="")
-        ttk.Label(info, textvariable=self.page_lbl, font=(FONT, 10, "bold")).pack(side="left")
-        self.draw_hint = tk.StringVar(value="")
-        tk.Label(info, textvariable=self.draw_hint, fg="#c0392b", font=(FONT, 10, "bold")).pack(side="right")
+        ttk.Label(card.head, textvariable=self.page_lbl, style="State.TLabel").pack(side="right")
 
-        box = ttk.Frame(left)
+        nav = ttk.Frame(card, style="Card.TFrame")
+        nav.pack(fill="x", pady=(0, 8))
+        self.draw_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(nav, text="✚  กวาดพื้นที่เพิ่มช่องข้อมูล", style="Draw.Toolbutton", variable=self.draw_mode,
+                        command=self._on_draw_toggle).pack(side="left")
+        self.show_labels = tk.BooleanVar(value=self._load_settings().get("show_labels", True) is not False)
+        ttk.Checkbutton(nav, text="🏷  หัวข้อในกรอบ", style="Label.Toolbutton", variable=self.show_labels,
+                        command=self._on_labels_toggle).pack(side="left", padx=(8, 0))
+        ttk.Button(nav, text="◀  หน้าก่อน", command=lambda: self.step(-1)).pack(side="left", padx=(12, 0))
+        ttk.Button(nav, text="หน้าถัดไป  ▶", command=lambda: self.step(1)).pack(side="left", padx=(6, 0))
+        ttk.Button(nav, text="พอดีหน้าจอ", command=lambda: self.set_zoom(1.0)).pack(side="right")
+        ttk.Button(nav, text="+", width=3, style="Small.TButton",
+                   command=lambda: self.set_zoom(self.zoom * 1.25)).pack(side="right", padx=(2, 8))
+        self.zoom_lbl = tk.StringVar(value="100%")
+        ttk.Label(nav, textvariable=self.zoom_lbl, width=5, anchor="center", style="Card.TLabel").pack(side="right")
+        ttk.Button(nav, text="−", width=3, style="Small.TButton",
+                   command=lambda: self.set_zoom(self.zoom / 1.25)).pack(side="right", padx=2)
+
+        self.draw_hint = tk.StringVar(value="")
+        self.hint_lbl = tk.Label(card, textvariable=self.draw_hint, bg=C["draw_bg"], fg=C["draw"],
+                                 font=(FONT, UI, "bold"), anchor="w", padx=10, pady=5)
+        self.draw_hint.trace_add("write", lambda *a: self._show_hint())
+
+        self.canvas_box = box = tk.Frame(card, bg=C["canvas"])
         box.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(box, bg="#8a8f98", highlightthickness=0)
+        self.canvas = tk.Canvas(box, bg=C["canvas"], highlightthickness=0)
         vs = ttk.Scrollbar(box, orient="vertical", command=self.canvas.yview)
         hs = ttk.Scrollbar(box, orient="horizontal", command=self.canvas.xview)
         self.canvas.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
@@ -193,30 +321,41 @@ class App(Root):
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        ttk.Label(card, text="กรอบเส้นประ = พื้นที่ที่กวาดไว้ (ใช้กับทุกหน้า ระบบจัดตำแหน่งให้ตรงแต่ละหน้าอัตโนมัติ)  •  "
+                             "Ctrl + ล้อเมาส์ = ซูม", style="Muted.TLabel").pack(fill="x", pady=(8, 0))
 
-        ttk.Label(left, text="กรอบเส้นประ = พื้นที่ที่กวาดไว้ (ใช้กับทุกหน้า) • หัวข้อแสดงใต้กรอบ",
-                  foreground="#555555").pack(fill="x", pady=(4, 0))
+    def _on_labels_toggle(self):
+        """กดซ่อน/แสดงป้ายหัวข้อข้างกรอบบนภาพ PDF (จำค่าไว้ใช้ครั้งต่อไป)"""
+        self._save_settings()
+        self.render_canvas()
+        self.status.set("แสดงหัวข้อในกรอบ" if self.show_labels.get() else "ซ่อนหัวข้อในกรอบ (กดปุ่ม 🏷 อีกครั้งเพื่อแสดง)")
+
+    def _show_hint(self):
+        if self.draw_hint.get():
+            self.hint_lbl.pack(fill="x", pady=(0, 8), before=self.canvas_box)
+        else:
+            self.hint_lbl.pack_forget()
 
     def _build_right(self, right):
-        head = ttk.Frame(right)
-        head.pack(fill="x")
-        ttk.Label(head, text="ข้อมูลที่อ่านได้ — คลิกแถวเพื่อดูภาพและแก้ไข",
-                  font=(FONT, 11, "bold")).pack(side="left")
-        ttk.Button(head, text="A+", width=4, command=lambda: self.change_font(1)).pack(side="right")
-        self.font_lbl = tk.StringVar(value=str(self.font_size))
-        ttk.Label(head, textvariable=self.font_lbl, width=3, anchor="center").pack(side="right")
-        ttk.Button(head, text="A−", width=4, command=lambda: self.change_font(-1)).pack(side="right")
-        ttk.Label(head, text="ขนาดตัวอักษร:").pack(side="right", padx=(0, 4))
-        # แบ่งขวาเป็น 2 ส่วนลากปรับสูง-ต่ำได้ : ตารางข้อมูล (บน) / ช่องบันทึกข้อมูล (ล่าง)
+        # แบ่งขวาเป็น 2 การ์ดลากปรับสูง-ต่ำได้ : ตารางข้อมูล (บน) / ช่องข้อมูล (ล่าง)
         self.rpane = ttk.Panedwindow(right, orient="vertical")
-        self.rpane.pack(fill="both", expand=True, pady=(4, 0))
-        tbox = ttk.Frame(self.rpane)
-        self.rpane.add(tbox, weight=3)
+        self.rpane.pack(fill="both", expand=True, padx=(6, 0))
+        top = ttk.Frame(self.rpane)
+        self.rpane.add(top, weight=3)
+        outer, card = self._card(top, "ข้อมูลที่อ่านได้", "คลิกแถวเพื่อดูภาพและแก้ไข")
+        outer.pack(fill="both", expand=True, pady=(0, 6))
+        legend = ttk.Frame(card.head, style="Card.TFrame")
+        legend.pack(side="right")
+        for txt, color in (("ครบ", "white"), ("ต้องตรวจ", ROW_BG["warn"][0]), ("แก้ไขแล้ว", ROW_BG["edited"][0])):
+            tk.Label(legend, text=f" {txt} ", bg=color, fg=C["text"], font=(FONT, UI-1),
+                     highlightthickness=1, highlightbackground=C["border"]).pack(side="left", padx=2)
+        tbox = tk.Frame(card, bg=C["border"], highlightthickness=1, highlightbackground=C["border"])
+        tbox.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tbox, show="headings", selectmode="browse")
         for kind, (even, odd) in ROW_BG.items():
             self.tree.tag_configure(f"{kind}0", background=even)
             self.tree.tag_configure(f"{kind}1", background=odd)
-        self.tree.tag_configure("grey", foreground="#888888")
+        self.tree.tag_configure("grey", foreground=C["muted"])
         self.tree.tag_configure("hover", background=HOVER_BG)
         self.tree.bind("<Motion>", self._on_tree_motion)
         self.tree.bind("<Leave>", lambda e: self._set_hover(None))
@@ -230,52 +369,51 @@ class App(Root):
         tbox.columnconfigure(0, weight=1)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
-        self.tab_custom = ttk.Frame(self.rpane, padding=(2, 6))
-        self.rpane.add(self.tab_custom, weight=2)
+        bottom = ttk.Frame(self.rpane)
+        self.rpane.add(bottom, weight=2)
+        outer, self.tab_custom = self._card(bottom, "ช่องข้อมูล", "ตั้งหัวข้อ • เลือกชนิดข้อมูล • แก้ค่าของหน้านี้")
+        outer.pack(fill="both", expand=True, pady=(6, 0))
         self._build_custom_tab(self.tab_custom)
         self._set_form_state(False)
 
     def _build_custom_tab(self, tab):
-        ttk.Label(tab, wraplength=520, justify="left", foreground="#555555", font=self.data_font,
-                  text="1) กดปุ่ม \"✚ กวาดพื้นที่เพิ่มช่องข้อมูล\" ด้านซ้าย แล้วลากเมาส์ครอบข้อความบนภาพ PDF\n"
-                       "2) พิมพ์หัวข้อของช่อง (ชื่อคอลัมน์ใน Excel)   3) กด \"บันทึกตัวกรอง\" เพื่อใช้กับ PDF ครั้งต่อไป\n"
-                       "ทุกช่องกำหนดเองทั้งหมด ใช้ได้กับ PDF แบบใดก็ได้ที่ตำแหน่งข้อมูลเหมือนกันทุกหน้า"
-                  ).pack(anchor="w", pady=(0, 6))
-        holder = ttk.Frame(tab)
+        holder = tk.Frame(tab, bg=C["card"])
         holder.pack(fill="both", expand=True)
-        bg = self.style.lookup("TFrame", "background") or self.cget("bg")
-        self.ccanvas = tk.Canvas(holder, height=90, highlightthickness=0, bg=bg)
+        self.ccanvas = tk.Canvas(holder, height=90, highlightthickness=0, bg=C["card"])
         cs = ttk.Scrollbar(holder, orient="vertical", command=self.ccanvas.yview)
         self.ccanvas.configure(yscrollcommand=cs.set)
-        self.crow_frame = ttk.Frame(self.ccanvas)
+        self.crow_frame = ttk.Frame(self.ccanvas, style="Card.TFrame")
         win = self.ccanvas.create_window((0, 0), window=self.crow_frame, anchor="nw")
         self.crow_frame.bind("<Configure>", lambda e: self.ccanvas.configure(scrollregion=self.ccanvas.bbox("all")))
         self.ccanvas.bind("<Configure>", lambda e: self.ccanvas.itemconfigure(win, width=e.width))
         self.ccanvas.pack(side="left", fill="both", expand=True)
         cs.pack(side="right", fill="y")
 
-        pbtns = ttk.Frame(tab)
-        pbtns.pack(fill="x", pady=(8, 0))
-        self.btn_save = ttk.Button(pbtns, text="✔ บันทึกค่า (Enter)", command=self.save)
-        self.btn_save.pack(side="left")
-        self.btn_save_next = ttk.Button(pbtns, text="บันทึกแล้วไปหน้าถัดไป ▶", command=self.save_next)
-        self.btn_save_next.pack(side="left", padx=6)
-        self.btn_revert = ttk.Button(pbtns, text="↺ คืนค่าที่ OCR อ่านได้", command=self.revert)
-        self.btn_revert.pack(side="right")
         self.info = tk.StringVar(value="")
-        ttk.Label(tab, textvariable=self.info, foreground="#555555", font=self.data_font).pack(anchor="w", pady=(4, 0))
-        ttk.Separator(tab).pack(fill="x", pady=6)
-        btns = ttk.Frame(tab)
+        ttk.Label(tab, textvariable=self.info, style="Info.TLabel").pack(anchor="w", pady=(8, 0))
+        pbtns = ttk.Frame(tab, style="Card.TFrame")
+        pbtns.pack(fill="x", pady=(8, 0))
+        ttk.Label(pbtns, text="ค่าในหน้านี้", style="Muted.TLabel", width=11).pack(side="left")
+        self.btn_save = ttk.Button(pbtns, text="✔  บันทึกค่า (Enter)", style="Primary.TButton", command=self.save)
+        self.btn_save.pack(side="left")
+        self.btn_save_next = ttk.Button(pbtns, text="บันทึกแล้วไปหน้าถัดไป  ▶", command=self.save_next)
+        self.btn_save_next.pack(side="left", padx=8)
+        self.btn_revert = ttk.Button(pbtns, text="↺  คืนค่าที่ OCR อ่านได้", command=self.revert)
+        self.btn_revert.pack(side="right")
+        ttk.Separator(tab).pack(fill="x", pady=10)
+        btns = ttk.Frame(tab, style="Card.TFrame")
         btns.pack(fill="x")
-        self.btn_fsave = ttk.Button(btns, text="💾 บันทึกตัวกรอง", style="Big.TButton", command=self.save_filters)
+        ttk.Label(btns, text="ตัวกรอง", style="Muted.TLabel", width=11).pack(side="left")
+        self.btn_fsave = ttk.Button(btns, text="💾  บันทึกตัวกรอง", style="Primary.TButton", command=self.save_filters)
         self.btn_fsave.pack(side="left")
-        ttk.Button(btns, text="↻ กวาดพื้นที่ใหม่", command=self.redraw_selected).pack(side="left", padx=6)
-        ttk.Button(btns, text="🗑 ลบที่เลือก", command=self.delete_selected).pack(side="left")
-        ttk.Button(btns, text="🗑 ล้างทั้งหมด", command=self.clear_all).pack(side="left", padx=6)
+        ttk.Button(btns, text="↻  กวาดพื้นที่ใหม่", command=self.redraw_selected).pack(side="left", padx=8)
+        ttk.Button(btns, text="🗑  ล้างทั้งหมด", style="Danger.TButton", command=self.clear_all).pack(side="right")
+        ttk.Button(btns, text="🗑  ลบที่เลือก", style="Danger.TButton", command=self.delete_selected).pack(side="right", padx=8)
+        foot = ttk.Frame(tab, style="Card.TFrame")
+        foot.pack(fill="x", pady=(10, 0))
         self.filter_state = tk.StringVar(value="")
-        ttk.Label(tab, textvariable=self.filter_state, font=(FONT, 10, "bold")).pack(anchor="w", pady=(6, 0))
-        ttk.Label(tab, text=f"เก็บในเครื่องนี้: {FILTERS}", foreground="#888888",
-                  font=(FONT, 8), wraplength=520).pack(anchor="w")
+        ttk.Label(foot, textvariable=self.filter_state, style="State.TLabel").pack(side="left")
+        ttk.Label(foot, text=f"เก็บในเครื่อง: …{os.sep}{FILTERS.parent.name}{os.sep}{FILTERS.name}", style="Muted.TLabel").pack(side="right")
 
     # ================= ช่องที่กำหนดเอง : โหลด/บันทึกตัวกรอง =================
     def _load_filters(self):
@@ -289,7 +427,8 @@ class App(Root):
                     continue
                 seen.add(fid)
                 out.append({"id": fid, "title": str(f.get("title") or "").strip() or f"ช่องที่ {len(out) + 1}",
-                            "box": box, "color": str(f.get("color") or CUSTOM_COLORS[len(out) % len(CUSTOM_COLORS)])})
+                            "box": box, "color": str(f.get("color") or CUSTOM_COLORS[len(out) % len(CUSTOM_COLORS)]),
+                            "kind": f.get("kind") if f.get("kind") in KIND_LABEL else "auto"})
             return out
         except Exception:  # noqa  ไม่มีไฟล์/ไฟล์เสีย -> เริ่มจากไม่มีตัวกรอง
             return []
@@ -309,7 +448,7 @@ class App(Root):
         if not self._validate_titles():
             return False
         data = {"version": 1, "fields": [{"id": f["id"], "title": f["title"].strip(), "box": f["box"],
-                                          "color": f["color"]} for f in self.custom]}
+                                          "color": f["color"], "kind": f.get("kind", "auto")} for f in self.custom]}
         try:
             FILTERS.parent.mkdir(parents=True, exist_ok=True)
             tmp = FILTERS.with_suffix(".tmp")
@@ -339,33 +478,41 @@ class App(Root):
             w.destroy()
         self.cvars = {}
         if not self.custom:
-            ttk.Label(self.crow_frame, text="(ยังไม่มีช่อง — กวาดพื้นที่บนภาพ PDF เพื่อเพิ่ม)",
-                      foreground="#888888").pack(anchor="w", padx=4, pady=8)
+            tk.Label(self.crow_frame, bg=C["card"], fg=C["muted"], font=(FONT, UI + 1), justify="left",
+                     text="ยังไม่มีช่องข้อมูล\n\n1) เปิด PDF   2) กดปุ่มสีส้ม \"✚ กวาดพื้นที่เพิ่มช่องข้อมูล\"\n"
+                          "3) ลากเมาส์ครอบข้อความบนภาพ   4) ตั้งหัวข้อ แล้วกด \"บันทึกตัวกรอง\""
+                     ).pack(anchor="w", padx=8, pady=12)
         else:
-            hdr = ttk.Frame(self.crow_frame)
-            hdr.pack(fill="x")
-            ttk.Label(hdr, text="", width=3).pack(side="left", padx=(6, 4))
-            ttk.Label(hdr, text="หัวข้อ (ชื่อคอลัมน์)").pack(side="left")
-            grip = tk.Label(hdr, text="⋮ ลากปรับความกว้าง ⋮", cursor="sb_h_double_arrow", fg="#1f4e78",
-                            bg="#dbe7f5", font=(FONT, 9))
+            hdr = ttk.Frame(self.crow_frame, style="Card.TFrame")
+            hdr.pack(fill="x", pady=(0, 4))
+            ttk.Label(hdr, text="", width=3, style="Card.TLabel").pack(side="left", padx=(6, 4))
+            ttk.Label(hdr, text="หัวข้อ (ชื่อคอลัมน์)", style="Muted.TLabel").pack(side="left")
+            grip = tk.Label(hdr, text=" ⇔ ลากปรับความกว้าง ", cursor="sb_h_double_arrow", fg=C["primary"],
+                            bg=C["head_bg"], font=(FONT, UI - 1))
             grip.pack(side="left", padx=8)
             grip.bind("<ButtonPress-1>", self._grip_start)
             grip.bind("<B1-Motion>", self._grip_drag)
-            ttk.Label(hdr, text="ค่าที่อ่านได้ (หน้านี้)").pack(side="left", padx=(6, 0))
-        neutral = self.cget("bg")
+            ttk.Label(hdr, text="ชนิดข้อมูล (กรองเฉพาะ)", style="Muted.TLabel").pack(side="left", padx=(6, 0))
+            ttk.Label(hdr, text="ค่าที่อ่านได้ (หน้านี้)", style="Muted.TLabel").pack(side="left", padx=(30, 0))
+        neutral = C["border"]
         for f in self.custom:
             fid = f["id"]
-            row = tk.Frame(self.crow_frame, highlightthickness=2,
+            row = tk.Frame(self.crow_frame, highlightthickness=2, bg=C["card"], padx=4, pady=4,
                            highlightbackground=SELECT_ROW_BG if fid == self.sel_custom else neutral)
-            row.pack(fill="x", pady=1)
+            row.pack(fill="x", pady=3)
             sw = tk.Label(row, bg=f["color"], width=2, cursor="hand2")
-            sw.pack(side="left", padx=(4, 4), fill="y")
+            sw.pack(side="left", padx=(2, 8), fill="y")
             tv, vv = tk.StringVar(value=f["title"]), tk.StringVar()
-            te = ttk.Entry(row, textvariable=tv, font=self.entry_font, width=self.title_w)
+            te = ttk.Entry(row, textvariable=tv, font=(FONT, UI + 1), width=self.title_w)
             te.pack(side="left")
+            kv = tk.StringVar(value=KIND_LABEL.get(f.get("kind", "auto"), KIND_LABEL["auto"]))
+            kc = ttk.Combobox(row, textvariable=kv, values=[v for _, v in core.KINDS], state="readonly",
+                              width=16, font=(FONT, UI))
+            kc.pack(side="left", padx=(6, 0))
+            kc.bind("<<ComboboxSelected>>", lambda e, fid=fid, kv=kv: self._on_kind_change(fid, KIND_BY_LABEL[kv.get()]))
             ve = ttk.Entry(row, textvariable=vv, font=self.entry_font)
             ve.pack(side="left", fill="x", expand=True, padx=(6, 2))
-            mk = tk.Label(row, text="", width=3, font=(FONT, 11, "bold"))
+            mk = tk.Label(row, text="", width=3, font=(FONT, UI + 2, "bold"), bg=C["card"])
             mk.pack(side="left", padx=(0, 4))
             tv.trace_add("write", lambda *a, fid=fid, tv=tv: self._on_title_change(fid, tv.get()))
             sw.bind("<Button-1>", lambda e, fid=fid: self._select_custom(fid))
@@ -383,7 +530,7 @@ class App(Root):
     def _grip_drag(self, e):
         """ลากแถบหัวตาราง: ปรับความกว้างช่องหัวข้อของ "ทุกช่อง" พร้อมกัน (ช่องค่าที่อ่านได้ยืดตามอัตโนมัติ)"""
         x0, w0 = self._grip0
-        cw = max(self.entry_font.measure("0"), 1)
+        cw = max(tkfont.Font(font=(FONT, UI + 1)).measure("0"), 1)
         self.title_w = max(8, min(60, w0 + int((e.x_root - x0) / cw)))
         for cv in self.cvars.values():
             cv["title_entry"].config(width=self.title_w)
@@ -425,11 +572,35 @@ class App(Root):
             self.after_cancel(self._title_job)
         self._title_job = self.after(250, self.render_canvas)
 
+    def _on_kind_change(self, fid, kind):
+        """เปลี่ยนชนิดข้อมูลของช่อง -> อ่านช่องนั้นใหม่ทุกหน้าด้วยตัวกรองใหม่"""
+        f = self._field(fid)
+        if f is None or f.get("kind", "auto") == kind:
+            return
+        f["kind"] = kind
+        self.filters_dirty = True
+        self._update_filter_state()
+        for it in self.items.values():
+            if it["r"]:
+                for key in ("custom", "_custom_orig", "_used"):
+                    it["r"].get(key, {}).pop(fid, None)
+                it["r"].get("_adjusted", set()).discard(fid)
+                it["r"]["_edited"] = self._is_edited(it)
+        for iid in self.tree.get_children():
+            self._refresh_row(iid)
+        self._load_form(self.items.get(self.cur))
+        self.status.set(f"ชนิดข้อมูล \"{f['title']}\" = {KIND_LABEL[kind]} — กำลังอ่านใหม่…" if self.items else
+                        f"ชนิดข้อมูล \"{f['title']}\" = {KIND_LABEL[kind]}")
+        self._maybe_sweep()
+
+    def _kinds(self):
+        return {f["id"]: f.get("kind", "auto") for f in list(self.custom)}
+
     def _select_custom(self, fid, scroll=True):
         if fid == self.sel_custom and not scroll:
             return
         self.sel_custom = fid
-        neutral = self.cget("bg")
+        neutral = C["border"]
         for i, cv in self.cvars.items():
             cv["row"].config(highlightbackground=SELECT_ROW_BG if i == fid else neutral)
         self.render_canvas(scroll_to=fid if scroll else None)
@@ -513,7 +684,7 @@ class App(Root):
             titles = {f["title"] for f in self.custom}
             while f"ช่องที่ {n}" in titles:
                 n += 1
-            f = {"id": "c_" + uuid.uuid4().hex[:8], "title": f"ช่องที่ {n}", "box": box, "color": color}
+            f = {"id": "c_" + uuid.uuid4().hex[:8], "title": f"ช่องที่ {n}", "box": box, "color": color, "kind": "auto"}
             self.custom.append(f)
         self.sel_custom = f["id"]
         self._custom_changed()
@@ -680,7 +851,7 @@ class App(Root):
                     shift = (0.0, 0.0) if first else core.estimate_shift(ref_img, img)
                     if snap:
                         r["custom"], r["_adjusted"], r["_used"] = core.read_regions_checked(
-                            img, list(snap.items()), ref, shift, None if first else ref_img)
+                            img, list(snap.items()), ref, shift, None if first else ref_img, self._kinds())
                     else:
                         r["custom"], r["_adjusted"], r["_used"] = {}, set(), {}
                     if first:           # หน้าแรก = ต้นแบบ: จำรูปแบบค่าและภาพไว้เทียบ/จัดกรอบทุกหน้าถัดไป
@@ -711,6 +882,8 @@ class App(Root):
             return
         ref = self._ref_shapes()
         need.sort(key=lambda n: (n[0] != self.cur))         # หน้าที่กำลังดูอยู่ก่อน
+        kids0 = self.tree.get_children()
+        need.sort(key=lambda n: n[0] != kids0[0])           # หน้าแรก (ต้นแบบ) ต้องอ่านก่อนเสมอ
         kids = self.tree.get_children()
         f0 = self.items[kids[0]]
         first_src = (kids[0], f0["path"], f0["page"])       # หน้าแรก = ต้นแบบสำหรับจัดกรอบ
@@ -734,11 +907,16 @@ class App(Root):
                 q.put(("status", f"กำลังอ่านช่องที่กำหนดเอง… หน้า {page} ({done + 1}/{len(need)})"))
                 try:
                     img = pr.render(path, page)
+                    kinds = self._kinds()
                     if iid == first_src[0]:
-                        vals, adj, used = core.read_regions_checked(img, miss, ref)
+                        vals, adj, used = core.read_regions_checked(img, miss, ref, kinds=kinds)
+                        for fid, v in vals.items():     # หน้าแรกเพิ่งอ่าน -> ใช้เป็นต้นแบบให้หน้าที่เหลือในรอบนี้
+                            if str(v).strip():
+                                for n in need:
+                                    n[4][fid] = core.shape(v)
                     else:
                         vals, adj, used = core.read_regions_checked(
-                            img, miss, ref, core.estimate_shift(ref_img, img), ref_img)
+                            img, miss, ref, core.estimate_shift(ref_img, img), ref_img, kinds)
                     q.put(("custom", iid, vals, dict(miss), adj, used))
                 except Exception as e:  # noqa
                     ok = False
@@ -947,7 +1125,7 @@ class App(Root):
         self.data_font.configure(size=fs)
         self.head_font.configure(size=fs)
         self.entry_font.configure(size=fs + 1)
-        self.style.configure("Treeview", font=self.data_font, rowheight=self.data_font.metrics("linespace") + 10)
+        self.style.configure("Treeview", font=self.data_font, rowheight=self.data_font.metrics("linespace") + 14)
         self.style.configure("Treeview.Heading", font=self.head_font)
 
     def change_font(self, delta):
@@ -965,7 +1143,8 @@ class App(Root):
     def _save_settings(self):
         try:
             SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-            SETTINGS.write_text(json.dumps({"font_size": self.font_size}), encoding="utf8")
+            SETTINGS.write_text(json.dumps({"font_size": self.font_size,
+                                            "show_labels": bool(self.show_labels.get())}), encoding="utf8")
         except Exception:  # noqa  บันทึกไม่ได้ก็ใช้งานต่อได้
             pass
 
@@ -1099,9 +1278,15 @@ class App(Root):
         else:
             self.canvas.yview_scroll(step * 3, "units")
 
-    def _label_box(self, c, x0, y1, text, color, tag):
-        t = c.create_text(x0 + 3, y1 + 1, anchor="nw", text=text, fill="white", font=(FONT, 9, "bold"), tags=tag)
+    def _label_box(self, c, x1, y0, y1, text, color, tag, x0=None):
+        """ป้ายหัวข้อไว้ท้ายกรอบ (ด้านขวา กึ่งกลางแนวตั้ง) ไม่ทับข้อความในกรอบหรือบรรทัดถัดไป"""
+        t = c.create_text(x1 + 8, (y0 + y1) / 2, anchor="w", text="◀ " + text, fill="white",
+                          font=(FONT, UI - 1, "bold"), tags=tag)
         bb = c.bbox(t)
+        if self._geom and bb[2] > self._geom[0] + self._geom[2] and x0 is not None:   # ล้นขอบขวาของภาพ -> ไว้ด้านซ้ายแทน
+            c.itemconfigure(t, text=text + " ▶", anchor="e")
+            c.coords(t, x0 - 8, (y0 + y1) / 2)
+            bb = c.bbox(t)
         c.tag_lower(c.create_rectangle(bb[0] - 3, bb[1], bb[2] + 3, bb[3], fill=color, outline="", tags=tag), t)
 
     def render_canvas(self, scroll_to=None):
@@ -1112,7 +1297,8 @@ class App(Root):
         it = self.items.get(self.cur)
         if it is None:
             self._geom = None
-            c.create_text(cw // 2, ch // 2, text=PLACEHOLDER, fill="white", font=(FONT, 16), justify="center")
+            c.create_text(cw // 2, ch // 2 - 30, text="📄", fill=C["muted"], font=(FONT, 48))
+            c.create_text(cw // 2, ch // 2 + 40, text=PLACEHOLDER, fill="#475569", font=(FONT, 15), justify="center")
             c.configure(scrollregion=(0, 0, cw, ch))
             return
         img, m = it["img"], 10
@@ -1123,7 +1309,7 @@ class App(Root):
         self._photo = self._img_cache[2]
         x_off = max(m, (cw - dw) // 2)
         self._geom = (x_off, m, dw, dh)
-        c.create_rectangle(x_off + 3, m + 3, x_off + dw + 3, m + dh + 3, fill="#5d626b", outline="")
+        c.create_rectangle(x_off + 3, m + 3, x_off + dw + 3, m + dh + 3, fill="#b9c1cd", outline="")
         c.create_image(x_off, m, anchor="nw", image=self._photo)
         target_y = None
         # ช่องข้อมูล: กรอบเส้นประ (แสดงทุกหน้า เพราะพื้นที่เดียวกันใช้กับทุกหน้า)
@@ -1134,7 +1320,8 @@ class App(Root):
             sel = f["id"] == self.sel_custom
             tag = f"cbox_{f['id']}"
             c.create_rectangle(x0, y0, x1, y1, outline=f["color"], width=4 if sel else 2, dash=(7, 3), tags=tag)
-            self._label_box(c, x0, y1, f["title"] or "(ไม่มีหัวข้อ)", f["color"], tag)
+            if self.show_labels.get():
+                self._label_box(c, x1, y0, y1, f["title"] or "(ไม่มีหัวข้อ)", f["color"], tag, x0)
             c.tag_bind(tag, "<Button-1>", lambda e, fid=f["id"]: (not self.draw_mode.get()) and self._select_custom(fid))
             if f["id"] == scroll_to:
                 target_y = y0

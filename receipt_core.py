@@ -215,10 +215,91 @@ _TH_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙OoIl|", "0123456789001
 _LOOSE_DATE = re.compile(r"^\s*([0-9๐-๙OoIl|]{1,2})\s*[-–—/.]\s*([ก-๙.]{1,6})\s*[-–—/.]\s*([0-9๐-๙OoIl|]{2,4})\s*$")
 
 
-def normalize_date(text):
+_DATE_IN = re.compile(r"([0-9๐-๙OoIl|]{1,2})\s*[-–—/.]\s*([ก-๙.]{1,6})\s*[-–—/.]\s*([0-9๐-๙OoIl|]{2,4})")
+
+# ชนิดข้อมูลของแต่ละช่อง (ผู้ใช้เลือก) -> กรองเฉพาะตัวอักษรที่ควรมีในช่องนั้น
+KINDS = [("auto", "อัตโนมัติ"), ("text", "ข้อความทั้งหมด"), ("letters", "ตัวอักษรเท่านั้น"),
+         ("digits", "ตัวเลขเท่านั้น"), ("numsym", "ตัวเลข+อักขระพิเศษ"), ("amount", "จำนวนเงิน"),
+         ("date", "วันที่")]
+SYMBOLS = "/-.,:()#+%&*_="
+# ตัวอักษรที่ OCR มักอ่านสลับกับตัวเลข (ใช้เฉพาะช่องที่เป็นตัวเลข)
+_DIGIT_LIKE = {"O": "0", "o": "0", "D": "0", "Q": "0", "I": "1", "l": "1", "|": "1", "!": "1", "i": "1",
+               "S": "5", "s": "5", "Z": "2", "z": "2", "B": "8", "G": "6", "b": "6", "g": "9", "q": "9",
+               "๐": "0", "๑": "1", "๒": "2", "๓": "3", "๔": "4", "๕": "5", "๖": "6", "๗": "7", "๘": "8", "๙": "9"}
+
+
+def _is_letter(ch):
+    return ("\u0e01" <= ch <= "\u0e4e") or (ch.isascii() and ch.isalpha())
+
+
+def filter_text(text, kind):
+    """กรองค่าที่อ่านได้ตามชนิดของช่อง ทิ้งตัวอักษรที่ไม่ควรมี และแก้ตัวที่ OCR อ่านสลับ (O->0, l->1 ...)
+    kind: text | letters | digits | numsym | amount | date | auto0 (ไม่กรอง แค่จัดวันที่ถ้าเป็นวันที่)"""
+    t = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not t or kind == "text":
+        return t
+    if kind == "auto0":
+        return normalize_date(t)
+    if kind == "date":
+        d = normalize_date(t, search=True)
+        return d if d != t or _LOOSE_DATE.match(t) else t
+    if kind == "letters":
+        out = "".join(ch if _is_letter(ch) or ch == " " else " " for ch in t)
+        words = out.split()
+        thai = sum(1 for ch in out if "\u0e01" <= ch <= "\u0e4e")
+        latin = sum(1 for ch in out if ch.isascii() and ch.isalpha())
+        if thai >= 2 * latin:   # ข้อความไทยเป็นหลัก -> คำภาษาอังกฤษที่ปนมามักเป็นเศษจากเส้น/ตัวเลขที่อ่านเพี้ยน (V, VME, uengng)
+            words = [w for w in words if not w.isascii()]
+        elif thai > latin:
+            words = [w for w in words if not (w.isascii() and len(w) <= 2)]
+        return " ".join(words)
+    if kind in ("digits", "numsym", "amount"):
+        mapped = "".join(_DIGIT_LIKE.get(ch, ch) for ch in t)
+        if kind == "digits":
+            return "".join(ch for ch in mapped if ch.isdigit())
+        if kind == "numsym":
+            out = "".join(ch for ch in mapped if ch.isdigit() or ch in SYMBOLS)
+            return out.strip(".,-:")
+        # amount: เก็บเฉพาะเลข , . - แล้วจัดรูปแบบ 1,234.50
+        out = "".join(ch for ch in mapped if ch.isdigit() or ch in ",.-")
+        neg = out.startswith("-")
+        out = out.replace("-", "")
+        if re.fullmatch(r"\d{1,3}(\.\d{3})+", out):          # 5.700 = 5,700 (จุดที่อ่านแทนจุลภาค)
+            out = out.replace(".", "")
+        if "." not in out and re.search(r",\d{2}$", out):   # 5700,00 / 1,234,56 -> ทศนิยม
+            head, _, dec = out.rpartition(",")
+            out = head + "." + dec
+        out = out.replace(",", "")
+        if out.count(".") > 1:
+            head, _, dec = out.rpartition(".")
+            out = head.replace(".", "") + "." + dec
+        if not re.fullmatch(r"\d+(\.\d+)?", out):
+            return out
+        v = float(out)
+        res = f"{v:,.2f}" if "." in out else f"{int(v):,}"
+        return ("-" if neg else "") + res
+    return t
+
+
+def infer_kind(ref_shape):
+    """โหมดอัตโนมัติ: เดาชนิดของช่องจากรูปแบบค่าหน้าแรก"""
+    if not ref_shape:
+        return "auto0"
+    if ref_shape in ("9-ก.ก.-9", "9-ก.-9"):
+        return "date"
+    if set(ref_shape) <= set("9" + SYMBOLS):
+        return "numsym"
+    if set(ref_shape) <= set("กA"):
+        return "letters"
+    return "auto0"
+
+
+def normalize_date(text, search=False):
     """แก้วันที่รูปแบบ 16-ม.ค.-69 ที่ OCR อ่านเพี้ยน: เลขไทย/ตัวอักษรที่หน้าตาคล้ายเลข (O->0, l->1),
     ชื่อเดือนผิด/ตกหล่น (ม.ก.->ม.ค., ม.->ม.ค.), ตัวคั่นผิด คืนค่าเดิมถ้าไม่ใช่รูปแบบวันที่"""
     m = _LOOSE_DATE.match(str(text or ""))
+    if not m and search:        # ตัดเฉพาะส่วนที่เป็นวันที่ ทิ้งข้อความอื่นที่ติดมา
+        m = _DATE_IN.search(str(text or ""))
     if not m:
         return text
     d, mon, y = (m.group(1).translate(_TH_DIGITS), m.group(2).strip("."), m.group(3).translate(_TH_DIGITS))
@@ -264,25 +345,31 @@ def _candidates(box):
     return out
 
 
-def read_regions_checked(img, fields, ref, shift=(0.0, 0.0), ref_img=None):
+def read_regions_checked(img, fields, ref, shift=(0.0, 0.0), ref_img=None, kinds=None):
     """อ่านทุกช่อง แล้วเทียบรูปแบบกับค่าของหน้าแรก (ref = {id: shape})
     ถ้าไม่ตรง (เช่นมีข้อความอื่นติดมา/พื้นที่เลื่อน) จะลองเลื่อน/หดกรอบอัตโนมัติ
     ref_img = ภาพหน้าแรก (ถ้ามี) ใช้จัดกรอบให้ตรงกับหน้านี้ ; shift = ที่หน้านี้เลื่อนจากหน้าแรก
     คืน ({id: ค่า}, {id ที่ปรับตำแหน่งอัตโนมัติ}, {id: กรอบที่ใช้อ่านจริงบนหน้านี้})"""
     vals, adjusted, used = {}, set(), {}
+    kinds = kinds or {}
     for fid, box in fields:
         try:
+            k = kinds.get(fid, "auto")
+            k = infer_kind(ref.get(fid)) if k == "auto" else k
+
+            def clean(v, k=k):
+                return filter_text(v, k)
             box = align_box(ref_img, img, box, shift)   # ชดเชยที่หน้านี้สแกนเลื่อน/เอียงจากหน้าแรก
             used[fid] = box
-            v = normalize_date(read_region(img, box))
+            v = clean(read_region(img, box))
             want = ref.get(fid)
             if want and shape(v) != want:
-                v2 = normalize_date(read_region(img, box, 2))       # ลองอ่านภาพขยาย 2 เท่า
+                v2 = clean(read_region(img, box, 2))       # ลองอ่านภาพขยาย 2 เท่า
                 if v2 and shape(v2) == want:
                     v, _ = v2, None
             if want and shape(v) != want:
                 for cand in _candidates(box):
-                    v2 = normalize_date(read_region(img, cand))
+                    v2 = clean(read_region(img, cand))
                     if v2 and shape(v2) == want:
                         v, _ = v2, adjusted.add(fid)
                         used[fid] = cand
