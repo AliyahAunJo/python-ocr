@@ -75,6 +75,235 @@ def count_pages(pdf):
         doc.close()
 
 
+class PageRenderer:
+    """เปิด PDF ค้างไว้เพื่อเรนเดอร์หน้าใดก็ได้ตามต้องการ (ใช้ในเธรดเดียว แล้วเรียก close())"""
+
+    def __init__(self):
+        self.docs = {}
+
+    def render(self, path, page, dpi=200):
+        import pypdfium2 as pdfium
+        doc = self.docs.get(path)
+        if doc is None:
+            doc = self.docs[path] = pdfium.PdfDocument(str(path))
+        return doc[page - 1].render(scale=dpi / 72).to_pil()
+
+    def close(self):
+        for d in self.docs.values():
+            d.close()
+        self.docs.clear()
+
+
+def read_region(img, box, scale=1):
+    """อ่านข้อความเฉพาะในกรอบที่ผู้ใช้กวาด: box = (x, y, w, h) พิกัด 0-1 ของทั้งหน้า (y=0 บนสุด)
+    ตัดภาพเฉพาะกรอบ (+ขอบเล็กน้อย) ไป OCR แล้วทิ้งตัวอักษรเศษที่ล้ำออกนอกกรอบ"""
+    import numpy as np
+    from PIL import Image
+    W, H = img.size
+    x, y, w, h = box
+    X0, Y0, X1, Y1 = x * W, y * H, (x + w) * W, (y + h) * H
+    px, py = 3.0, 3.0   # ขอบเผื่อน้อยๆ กันข้อความข้างเคียงติดเข้ามา
+    cx0, cy0 = max(0, int(X0 - px)), max(0, int(Y0 - py))
+    cx1, cy1 = min(W, int(X1 + px)), min(H, int(Y1 + py))
+    if cx1 - cx0 < 4 or cy1 - cy0 < 4:
+        return ""
+    m = 20  # ขอบขาวรอบภาพ ช่วยให้ตัวตรวจจับข้อความเจอตัวอักษรที่ชิดขอบ
+    canvas = Image.new("RGB", (cx1 - cx0 + 2 * m, cy1 - cy0 + 2 * m), "white")
+    canvas.paste(img.crop((cx0, cy0, cx1, cy1)).convert("RGB"), (m, m))
+    if scale != 1:      # ขยายภาพก่อนอ่าน ช่วยตัวอักษรเล็ก/จางให้ชัดขึ้น (พิกัดทั้งหมดขยายตาม)
+        canvas = canvas.resize((int(canvas.width * scale), int(canvas.height * scale)), Image.LANCZOS)
+        m = m * scale
+    arr = np.array(canvas)
+    # พื้นที่ว่าง (แทบไม่มีหมึก) -> ไม่มีข้อความ ไม่ต้องให้โมเดลเดา
+    region = np.array(img.crop((int(X0), int(Y0), max(int(X1), int(X0) + 1), max(int(Y1), int(Y0) + 1))).convert("L"))
+    if region.size == 0 or (region < 140).mean() < 0.004:
+        return ""
+    r = get_engine()(arr)
+    rx0, ry0, rx1, ry1 = [v * scale for v in (X0 - cx0, Y0 - cy0, X1 - cx0, Y1 - cy0)]
+    rx0, ry0, rx1, ry1 = rx0 + m, ry0 + m, rx1 + m, ry1 + m
+    tx, ty = 3.0 * scale, 3.0 * scale
+    items = []  # (กลางแนวตั้ง, ซ้ายสุด, สูง, ข้อความ)
+    boxes = getattr(r, "boxes", None)
+    if boxes is not None:
+        for b4, txt in zip(boxes, r.txts):
+            xs = [p[0] for p in b4]; ys = [p[1] for p in b4]
+            cxm, cym = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+            tw, th = max(max(xs) - min(xs), 1.0), max(max(ys) - min(ys), 1.0)
+            ox = min(max(xs), rx1 + tx) - max(min(xs), rx0 - tx)     # ส่วนที่ซ้อนกับกรอบ
+            oy = min(max(ys), ry1 + ty) - max(min(ys), ry0 - ty)
+            # ต้องอยู่ในกรอบจริง: จุดกึ่งกลางในกรอบ และส่วนใหญ่ของข้อความ (>=50%) ซ้อนกับกรอบ
+            if (rx0 - tx <= cxm <= rx1 + tx and ry0 - ty <= cym <= ry1 + ty and txt.strip()
+                    and ox >= 0.5 * tw and oy >= 0.5 * th):
+                items.append((cym, min(xs), max(ys) - min(ys), txt.strip()))
+    if not items:  # ตรวจจับไม่เจอ (กรอบเล็กมาก) -> ให้โมเดลอ่านทั้งภาพเป็น 1 บรรทัด
+        r2 = get_engine()(arr, use_det=False, use_cls=False, use_rec=True)
+        return " ".join(t.strip() for t in (r2.txts or ()) if t.strip())
+    items.sort()
+    lines, cur = [], [items[0]]
+    for it in items[1:]:
+        avg_h = sum(i[2] for i in cur) / len(cur)
+        if it[0] - sum(i[0] for i in cur) / len(cur) > 0.6 * avg_h:
+            lines.append(cur); cur = [it]
+        else:
+            cur.append(it)
+    lines.append(cur)
+    return " ".join(t[3] for ln in lines for t in sorted(ln, key=lambda i: i[1]))
+
+
+def estimate_shift(ref, img, width=700):
+    """หาว่าหน้า img เลื่อน (สแกนขยับ) จากหน้าต้นแบบ ref เท่าไร ด้วย phase correlation
+    คืน (dx, dy) หน่วย 0-1 ของขนาดหน้า : ตำแหน่งในหน้า img = ตำแหน่งในหน้าต้นแบบ + (dx, dy)
+    เลื่อนเกิน 8% ถือว่าไม่น่าเชื่อถือ -> (0, 0)"""
+    import numpy as np
+    from PIL import Image
+
+    def prep(im):
+        g = im.convert("L")
+        g = g.resize((width, max(1, int(g.height * width / g.width))), Image.BILINEAR)
+        a = 255.0 - np.asarray(g, dtype=np.float32)
+        return a - a.mean()
+    try:
+        a, b = prep(ref), prep(img)
+        h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
+        a, b = a[:h, :w], b[:h, :w]
+        win = np.outer(np.hanning(h), np.hanning(w)).astype(np.float32)
+        fa, fb = np.fft.fft2(a * win), np.fft.fft2(b * win)
+        cross = fb * np.conj(fa)
+        cross /= np.abs(cross) + 1e-6
+        corr = np.fft.ifft2(cross).real
+        iy, ix = np.unravel_index(np.argmax(corr), corr.shape)
+        dy = iy - h if iy > h // 2 else iy
+        dx = ix - w if ix > w // 2 else ix
+        if abs(dx) / w > 0.08 or abs(dy) / h > 0.08:
+            return (0.0, 0.0)
+        return (float(dx) / w, float(dy) / h)
+    except Exception:  # noqa
+        return (0.0, 0.0)
+
+
+def shift_box(box, shift):
+    x, y, w, h = box
+    return [min(max(x + shift[0], 0.0), 1.0 - w), min(max(y + shift[1], 0.0), 1.0 - h), w, h]
+
+
+def align_box(ref_img, img, box, shift=(0.0, 0.0)):
+    """ปรับกรอบให้ตรงกับหน้า img อีกชั้น โดยเทียบภาพรอบๆ กรอบกับหน้าต้นแบบ (แก้สแกนเอียง/เลื่อนไม่เท่ากันทั้งหน้า)
+    คืนกรอบ [x, y, w, h] ที่ใช้อ่านจริงบนหน้า img"""
+    b0 = shift_box(box, shift)
+    if ref_img is None:
+        return b0
+    mx, my = 0.03, 0.02
+    try:
+        x, y, w, h = box
+        W, H = ref_img.size
+        W2, H2 = img.size
+        a = ref_img.crop((int((x - mx) * W), int((y - my) * H), int((x + w + mx) * W), int((y + h + my) * H)))
+        bx, by = b0[0], b0[1]
+        b = img.crop((int((bx - mx) * W2), int((by - my) * H2), int((bx + w + mx) * W2), int((by + h + my) * H2)))
+        if min(a.size) < 16 or min(b.size) < 16:
+            return b0
+        d = estimate_shift(a, b, width=min(a.width, b.width))
+        dx, dy = d[0] * a.width / W, d[1] * a.height / H
+        if abs(dx) > 0.012 or abs(dy) > 0.012:
+            return b0
+        return shift_box(b0, (dx, dy))
+    except Exception:  # noqa
+        return b0
+
+
+_TH_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙OoIl|", "012345678900111")
+_LOOSE_DATE = re.compile(r"^\s*([0-9๐-๙OoIl|]{1,2})\s*[-–—/.]\s*([ก-๙.]{1,6})\s*[-–—/.]\s*([0-9๐-๙OoIl|]{2,4})\s*$")
+
+
+def normalize_date(text):
+    """แก้วันที่รูปแบบ 16-ม.ค.-69 ที่ OCR อ่านเพี้ยน: เลขไทย/ตัวอักษรที่หน้าตาคล้ายเลข (O->0, l->1),
+    ชื่อเดือนผิด/ตกหล่น (ม.ก.->ม.ค., ม.->ม.ค.), ตัวคั่นผิด คืนค่าเดิมถ้าไม่ใช่รูปแบบวันที่"""
+    m = _LOOSE_DATE.match(str(text or ""))
+    if not m:
+        return text
+    d, mon, y = (m.group(1).translate(_TH_DIGITS), m.group(2).strip("."), m.group(3).translate(_TH_DIGITS))
+    if not (d.isdigit() and y.isdigit() and 1 <= int(d) <= 31):
+        return text
+    mon = mon + "."
+    cand = [x for x in MONTHS if x.startswith(mon)]
+    if mon in MONTHS:
+        mon_fixed = mon
+    elif len(cand) == 1:
+        mon_fixed = cand[0]
+    else:
+        mon_fixed = fix_month(mon.rstrip("."))
+        if mon_fixed not in MONTHS:
+            return text
+    return f"{int(d)}-{mon_fixed}-{y}"
+
+
+def shape(text):
+    """รูปแบบของข้อความ ใช้เทียบหน้าแรกกับหน้าอื่น: เลข->9 ไทย->ก อังกฤษ->A ตัวเดียวกันติดกันยุบเป็นตัวเดียว
+    ตัดช่องว่างและจุลภาคคั่นหลักพันทิ้ง (8,700 กับ 650 ถือว่ารูปแบบเดียวกัน)"""
+    import re as _re
+    t = _re.sub(r"(?<=\d),(?=\d{3})", "", str(text or ""))
+    out = []
+    for ch in t:
+        if ch.isspace():
+            continue
+        c = "9" if ch.isdigit() else "ก" if "\u0e00" <= ch <= "\u0e7f" else "A" if ch.isalpha() else ch
+        if not out or out[-1] != c:
+            out.append(c)
+    return "".join(out)
+
+
+def _candidates(box):
+    """ตำแหน่งสำรองที่ลองอ่านเมื่อรูปแบบไม่ตรงกับหน้าแรก (เลื่อนเล็กน้อย / หดกรอบ) เรียงจากใกล้ไปไกล"""
+    x, y, w, h = box
+    out = []
+    for dx, dy in ((0, .006), (0, -.006), (.008, 0), (-.008, 0), (.008, .006), (-.008, -.006),
+                   (.016, 0), (-.016, 0), (0, .012), (0, -.012)):
+        out.append([min(max(x + dx, 0), 1 - w), min(max(y + dy, 0), 1 - h), w, h])
+    sx, sy = w * 0.12, h * 0.12
+    out.append([x + sx, y + sy, max(w - 2 * sx, 0.004), max(h - 2 * sy, 0.004)])
+    return out
+
+
+def read_regions_checked(img, fields, ref, shift=(0.0, 0.0), ref_img=None):
+    """อ่านทุกช่อง แล้วเทียบรูปแบบกับค่าของหน้าแรก (ref = {id: shape})
+    ถ้าไม่ตรง (เช่นมีข้อความอื่นติดมา/พื้นที่เลื่อน) จะลองเลื่อน/หดกรอบอัตโนมัติ
+    ref_img = ภาพหน้าแรก (ถ้ามี) ใช้จัดกรอบให้ตรงกับหน้านี้ ; shift = ที่หน้านี้เลื่อนจากหน้าแรก
+    คืน ({id: ค่า}, {id ที่ปรับตำแหน่งอัตโนมัติ}, {id: กรอบที่ใช้อ่านจริงบนหน้านี้})"""
+    vals, adjusted, used = {}, set(), {}
+    for fid, box in fields:
+        try:
+            box = align_box(ref_img, img, box, shift)   # ชดเชยที่หน้านี้สแกนเลื่อน/เอียงจากหน้าแรก
+            used[fid] = box
+            v = normalize_date(read_region(img, box))
+            want = ref.get(fid)
+            if want and shape(v) != want:
+                v2 = normalize_date(read_region(img, box, 2))       # ลองอ่านภาพขยาย 2 เท่า
+                if v2 and shape(v2) == want:
+                    v, _ = v2, None
+            if want and shape(v) != want:
+                for cand in _candidates(box):
+                    v2 = normalize_date(read_region(img, cand))
+                    if v2 and shape(v2) == want:
+                        v, _ = v2, adjusted.add(fid)
+                        used[fid] = cand
+                        break
+            vals[fid] = v
+        except Exception:  # noqa
+            vals[fid] = ""
+    return vals, adjusted, used
+
+
+def read_regions(img, fields):
+    """fields: รายการ (id, box) -> {id: ข้อความที่อ่านได้}"""
+    out = {}
+    for fid, box in fields:
+        try:
+            out[fid] = read_region(img, box)
+        except Exception:  # noqa  อ่านช่องใดช่องหนึ่งพลาดไม่ให้ล้มทั้งหน้า
+            out[fid] = ""
+    return out
+
+
 MONTHS = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 
 
@@ -164,15 +393,16 @@ def parse_page(tokens):
     return res
 
 
-def write_excel(rows, path):
-    """rows: รายการ (หน้า, ผลลัพธ์) ; ผลลัพธ์แต่ละแถวมีคีย์ "file" = ชื่อไฟล์ PDF ต้นทาง"""
+def write_excel(rows, path, extra=()):
+    """rows: รายการ (หน้า, ผลลัพธ์) ; ผลลัพธ์แต่ละแถวมีคีย์ "file" = ชื่อไฟล์ PDF ต้นทาง
+    extra: ช่องที่ผู้ใช้กำหนดเอง [(id, หัวข้อ), ...] ค่าอยู่ใน r["custom"][id] ต่อท้ายช่องมาตรฐาน"""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
     wb = Workbook()
     ws = wb.active
     ws.title = "ใบเสร็จรับเงิน"
-    ws.append(["ชื่อไฟล์", "หน้า"] + [h for _, h in FIELDS] + ["หมายเหตุ"])
+    ws.append(["ชื่อไฟล์", "หน้า"] + [h for _, h in FIELDS] + [t for _, t in extra] + ["หมายเหตุ"])
     for c in ws[1]:
         c.font = Font(bold=True, color="FFFFFF")
         c.fill = PatternFill("solid", fgColor="1F4E78")
@@ -184,14 +414,60 @@ def write_excel(rows, path):
         notes = [("ไม่พบ: " + ", ".join(missing))] if missing else []
         if r.get("_edited"):
             notes.append("แก้ไขด้วยมือ")
-        ws.append([r.get("file", ""), page] + [r[k] for k, _ in FIELDS] + [" / ".join(notes)])
+        custom = r.get("custom") or {}
+        ws.append([r.get("file", ""), page] + [r[k] for k, _ in FIELDS]
+                  + [custom.get(fid, "") for fid, _ in extra] + [" / ".join(notes)])
         rr = ws.max_row
         for j, (k, _) in enumerate(FIELDS, start=3):
             if r[k] in ("", None):
                 ws.cell(rr, j).fill = warn
         ws.cell(rr, amount_col).number_format = "#,##0.00"
         ws.cell(rr, 2).alignment = Alignment(horizontal="center")
-    for i, w in enumerate([30, 8, 18, 22, 16, 28, 14, 26], start=1):
+    widths = [30, 8, 18, 22, 16, 28, 14] + [24] * len(extra) + [26]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+    ws.freeze_panes = "A2"
+    wb.save(path)
+
+
+def write_excel_custom(rows, path, fields, ref=None):
+    """V6: Excel จากช่องที่ผู้ใช้กวาดเองทั้งหมด (ใช้กับ PDF แบบใดก็ได้)
+    rows: [(หน้า, ผลลัพธ์)] โดย r["file"] = ชื่อไฟล์, r["custom"][id] = ค่า ; fields: [(id, หัวข้อ), ...]"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "ข้อมูลจาก PDF"
+    ws.append(["ชื่อไฟล์", "หน้า"] + [t for _, t in fields] + ["หมายเหตุ"])
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    warn = PatternFill("solid", fgColor="FFF2CC")
+    bad_fill = PatternFill("solid", fgColor="F8CBAD")
+    for page, r in rows:
+        custom = r.get("custom") or {}
+        vals = [custom.get(fid, "") for fid, _ in fields]
+        missing = [t for (fid, t), v in zip(fields, vals) if not str(v).strip()]
+        notes = ["ว่าง: " + ", ".join(missing)] if missing else []
+        bad = [t for fid, t in fields if fid in (r.get("_flags") or ())]
+        if bad:
+            notes.append("รูปแบบไม่ตรงหน้าแรก: " + ", ".join(bad))
+        adj = [t for fid, t in fields if fid in (r.get("_adjusted") or ())]
+        if adj:
+            notes.append("ปรับตำแหน่งอัตโนมัติ: " + ", ".join(adj))
+        if r.get("_edited"):
+            notes.append("แก้ไขด้วยมือ")
+        ws.append([r.get("file", ""), page] + vals + [" / ".join(notes)])
+        rr = ws.max_row
+        ws.cell(rr, 2).alignment = Alignment(horizontal="center")
+        for j, ((fid, _t), v) in enumerate(zip(fields, vals), start=3):
+            if not str(v).strip():
+                ws.cell(rr, j).fill = warn
+            elif fid in (r.get("_flags") or ()):
+                ws.cell(rr, j).fill = bad_fill
+    for i, w in enumerate([30, 8] + [24] * len(fields) + [26], start=1):
         ws.column_dimensions[get_column_letter(i)].width = w
     ws.freeze_panes = "A2"
     wb.save(path)

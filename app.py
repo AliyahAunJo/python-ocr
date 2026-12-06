@@ -1,8 +1,8 @@
-"""โปรแกรมดึงข้อมูลใบเสร็จรับเงินจาก PDF -> ตรวจสอบ/แก้ไข -> Export Excel
+"""โปรแกรมดึงข้อมูลจาก PDF ใดก็ได้ ด้วยการกวาดพื้นที่เอง -> ตรวจสอบ/แก้ไข -> Export Excel   (V6)
 
-ซ้าย : ภาพหน้า PDF พร้อมกรอบสีตรงจุดที่ OCR อ่านแต่ละช่อง
-ขวา  : ตารางข้อมูลทุกหน้า + ฟอร์มแก้ไขหน้าที่เลือก
-ตรวจสอบ/แก้ไขให้เรียบร้อยแล้วค่อยกด "Export Excel"
+ซ้าย : ภาพหน้า PDF + โหมด "กวาดพื้นที่" ลากเมาส์ครอบข้อความ เพื่อเพิ่มเป็นช่องข้อมูล (ทุกช่องกำหนดเอง)
+ขวา  : ตารางข้อมูลทุกหน้า + ช่องข้อมูล (ตั้งหัวข้อ/แก้ค่า/ลบ/บันทึกตัวกรอง)
+ตัวกรองที่บันทึกไว้เก็บในเครื่อง (filters.json) และใช้กับ PDF ครั้งต่อไปอัตโนมัติ
 """
 import json
 import os
@@ -12,6 +12,7 @@ import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
+import uuid
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -28,26 +29,21 @@ except Exception:  # ไม่มี/โหลด tkinterdnd2 ไม่ได้
     Root = tk.Tk
     HAS_DND = False
 
+APP_VERSION = "V6"
 FONT = "Tahoma" if sys.platform.startswith("win") else "Helvetica"
 PREVIEW_DPI = 110          # ความละเอียดภาพตัวอย่างฝั่งซ้าย (OCR ใช้ 200 dpi แยกต่างหาก)
-FIELD_KEYS = [k for k, _ in core.FIELDS]
-LABELS = dict(core.FIELDS)
-COLORS = {"delivery_date": "#e67e22", "receipt_date": "#8e44ad", "doc_no": "#2471a3",
-          "payer": "#1e8449", "amount": "#c0392b"}
+CUSTOM_COLORS = ["#d81b60", "#00897b", "#5e35b1", "#6d4c41", "#546e7a", "#c0ca33", "#039be5", "#f4511e"]
 # สีพื้นแถว (สลับสีคู่/คี่) และแถบสีตอนเอาเมาส์ชี้
 ROW_BG = {"normal": ("#ffffff", "#eef3fa"), "warn": ("#fff2cc", "#ffe8a3"),
           "edited": ("#e2f0d9", "#d0e6c1"), "pending": ("#ffffff", "#f4f4f4")}
 HOVER_BG = "#bcd7f5"
+SELECT_ROW_BG = "#cfe3f7"
 FONT_MIN, FONT_MAX = 8, 22
-SETTINGS = Path(os.environ.get("APPDATA") or Path.home()) / "ReceiptOCR" / "settings.json"
+MIN_DRAG = 8               # ลากสั้นกว่านี้ (พิกเซล) ถือว่าคลิก ไม่สร้างช่อง
+DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "ReceiptOCR"
+SETTINGS = DATA_DIR / "settings.json"
+FILTERS = DATA_DIR / "filters.json"      # ตัวกรอง (ช่องที่กำหนดเอง) ที่บันทึกไว้ในเครื่อง
 PLACEHOLDER = "ลากไฟล์ PDF มาวางที่นี่\nหรือกดปุ่ม \"เปิด PDF\"" if HAS_DND else "กดปุ่ม \"เปิด PDF\" เพื่อเริ่ม"
-
-
-def fmt(key, value):
-    """แปลงค่าเป็นข้อความสำหรับแสดงผล"""
-    if value in (None, ""):
-        return ""
-    return f"{value:,.2f}" if key == "amount" else str(value)
 
 
 def _open(path, select=False):
@@ -67,9 +63,9 @@ def _open(path, select=False):
 class App(Root):
     def __init__(self):
         super().__init__()
-        self.title("ดึงข้อมูลใบเสร็จรับเงิน PDF → ตรวจสอบ → Excel")
-        self.geometry("1400x840")
-        self.minsize(1100, 640)
+        self.title(f"ดึงข้อมูลจาก PDF ด้วยการกวาดพื้นที่ → ตรวจสอบ → Excel  ({APP_VERSION})")
+        self.geometry("1440x860")
+        self.minsize(1100, 680)
         self.option_add("*Font", (FONT, 10))
         size = self._load_settings().get("font_size", 10)
         self.font_size = size if isinstance(size, int) and FONT_MIN <= size <= FONT_MAX else 10
@@ -83,12 +79,12 @@ class App(Root):
         self._hover = None
 
         self.q = queue.Queue()
-        self.items = {}          # iid -> {"file", "path", "page", "img", "r", "orig"}
+        self.items = {}          # iid -> {"file","path","page","img","r","orig","idx"}
         self.files = []
         self.cur = None          # iid ของหน้าที่แสดงอยู่
         self.zoom = 1.0          # 1.0 = พอดีความกว้าง
-        self.focus_field = None
         self.form_loaded = {}
+        self.form_loaded_custom = {}
         self.busy = False
         self.cancel = False
         self.dirty = False       # มีข้อมูลที่ยังไม่ได้ export
@@ -96,8 +92,22 @@ class App(Root):
         self._photo = None
         self._img_cache = (None, None, None)
         self._resize_job = None
+        self._geom = None        # (x_off, y_off, กว้าง, สูง) ของภาพหน้าบน canvas ใช้แปลงพิกัดเมาส์
+        # --- ช่องที่กำหนดเอง (ตัวกรองที่ผู้ใช้กวาดพื้นที่) ---
+        self.custom = self._load_filters()   # [{"id","title","box":[x,y,w,h],"color"}]
+        self.sel_custom = None
+        self.title_w = 20       # ความกว้างช่องหัวข้อ (ตัวอักษร) ใช้เท่ากันทุกช่อง ลากปรับได้
+        self._grip0 = (0, 20)
+        self.filters_dirty = False
+        self.draw_target = None  # id ของช่องที่กำลัง "กวาดพื้นที่ใหม่"
+        self.cvars = {}          # id -> {"row","title","value","swatch","title_entry","value_entry"}
+        self._drag0 = None
+        self._drag_id = None
+        self._title_job = None
 
         self._build()
+        self._rebuild_custom_rows()
+        self._setup_columns()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(100, self._poll)
         self.after(150, self.render_canvas)
@@ -109,7 +119,7 @@ class App(Root):
         bar.pack(fill="x")
         self.btn_open = ttk.Button(bar, text="📂 เปิด PDF…", style="Big.TButton", command=self.choose)
         self.btn_open.pack(side="left")
-        self.btn_stop = ttk.Button(bar, text="■ หยุด OCR", command=self.stop, state="disabled")
+        self.btn_stop = ttk.Button(bar, text="■ หยุด", command=self.stop, state="disabled")
         self.btn_stop.pack(side="left", padx=(6, 0))
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
         self.btn_export = ttk.Button(bar, text="💾 Export Excel", style="Big.TButton",
@@ -136,7 +146,8 @@ class App(Root):
         for key, fn in (("<Control-o>", self.choose), ("<Control-s>", self.export),
                         ("<Control-equal>", lambda: self.change_font(1)), ("<Control-plus>", lambda: self.change_font(1)),
                         ("<Control-minus>", lambda: self.change_font(-1)),
-                        ("<Prior>", lambda: self.step(-1)), ("<Next>", lambda: self.step(1))):
+                        ("<Prior>", lambda: self.step(-1)), ("<Next>", lambda: self.step(1)),
+                        ("<Escape>", self._exit_draw)):
             self.bind(key, lambda e, fn=fn: (fn(), "break")[1])
         if HAS_DND:
             for w in (self, self.canvas, self.tree):
@@ -145,16 +156,24 @@ class App(Root):
 
     def _build_left(self, left):
         nav = ttk.Frame(left)
-        nav.pack(fill="x", pady=(0, 4))
+        nav.pack(fill="x", pady=(0, 2))
         ttk.Button(nav, text="◀ หน้าก่อน", command=lambda: self.step(-1)).pack(side="left")
-        ttk.Button(nav, text="หน้าถัดไป ▶", command=lambda: self.step(1)).pack(side="left", padx=(4, 0))
-        self.page_lbl = tk.StringVar(value="")
-        ttk.Label(nav, textvariable=self.page_lbl, font=(FONT, 10, "bold")).pack(side="left", padx=10)
+        ttk.Button(nav, text="หน้าถัดไป ▶", command=lambda: self.step(1)).pack(side="left", padx=(4, 10))
+        self.draw_mode = tk.BooleanVar(value=False)
+        ttk.Checkbutton(nav, text="✚ กวาดพื้นที่เพิ่มช่องข้อมูล", style="Toolbutton", variable=self.draw_mode,
+                        command=self._on_draw_toggle).pack(side="left")
         ttk.Button(nav, text="พอดีหน้าจอ", command=lambda: self.set_zoom(1.0)).pack(side="right")
         ttk.Button(nav, text="+", width=3, command=lambda: self.set_zoom(self.zoom * 1.25)).pack(side="right", padx=2)
         self.zoom_lbl = tk.StringVar(value="100%")
         ttk.Label(nav, textvariable=self.zoom_lbl, width=6, anchor="center").pack(side="right")
         ttk.Button(nav, text="−", width=3, command=lambda: self.set_zoom(self.zoom / 1.25)).pack(side="right", padx=2)
+
+        info = ttk.Frame(left)
+        info.pack(fill="x", pady=(0, 4))
+        self.page_lbl = tk.StringVar(value="")
+        ttk.Label(info, textvariable=self.page_lbl, font=(FONT, 10, "bold")).pack(side="left")
+        self.draw_hint = tk.StringVar(value="")
+        tk.Label(info, textvariable=self.draw_hint, fg="#c0392b", font=(FONT, 10, "bold")).pack(side="right")
 
         box = ttk.Frame(left)
         box.pack(fill="both", expand=True)
@@ -171,13 +190,12 @@ class App(Root):
         self.canvas.bind("<MouseWheel>", self._on_wheel)
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
 
-        legend = ttk.Frame(left)
-        legend.pack(fill="x", pady=(4, 0))
-        ttk.Label(legend, text="กรอบสี = ตำแหน่งที่อ่านได้:").pack(side="left")
-        for k in FIELD_KEYS:
-            tk.Label(legend, text=f" {LABELS[k]} ", bg=COLORS[k], fg="white",
-                     font=(FONT, 9, "bold")).pack(side="left", padx=2)
+        ttk.Label(left, text="กรอบเส้นประ = พื้นที่ที่กวาดไว้ (ใช้กับทุกหน้า) • หัวข้อแสดงใต้กรอบ",
+                  foreground="#555555").pack(fill="x", pady=(4, 0))
 
     def _build_right(self, right):
         head = ttk.Frame(right)
@@ -189,17 +207,12 @@ class App(Root):
         ttk.Label(head, textvariable=self.font_lbl, width=3, anchor="center").pack(side="right")
         ttk.Button(head, text="A−", width=4, command=lambda: self.change_font(-1)).pack(side="right")
         ttk.Label(head, text="ขนาดตัวอักษร:").pack(side="right", padx=(0, 4))
-        tbox = ttk.Frame(right)
-        tbox.pack(fill="both", expand=True, pady=(4, 6))
-        cols = ["file", "page"] + FIELD_KEYS + ["state"]
-        self.tree = ttk.Treeview(tbox, columns=cols, show="headings", selectmode="browse")
-        heads = {"file": ("ชื่อไฟล์", 120, "w"), "page": ("หน้า", 44, "center"), "state": ("สถานะ", 110, "w"),
-                 "delivery_date": (None, 96, "w"), "receipt_date": (None, 96, "w"), "doc_no": (None, 96, "w"),
-                 "payer": (None, 110, "w"), "amount": (None, 86, "e")}
-        for c in cols:
-            text, width, anchor = heads[c]
-            self.tree.heading(c, text=text or LABELS[c])
-            self.tree.column(c, width=width, minwidth=40, anchor=anchor, stretch=c in ("payer", "file"))
+        # แบ่งขวาเป็น 2 ส่วนลากปรับสูง-ต่ำได้ : ตารางข้อมูล (บน) / ช่องบันทึกข้อมูล (ล่าง)
+        self.rpane = ttk.Panedwindow(right, orient="vertical")
+        self.rpane.pack(fill="both", expand=True, pady=(4, 0))
+        tbox = ttk.Frame(self.rpane)
+        self.rpane.add(tbox, weight=3)
+        self.tree = ttk.Treeview(tbox, show="headings", selectmode="browse")
         for kind, (even, odd) in ROW_BG.items():
             self.tree.tag_configure(f"{kind}0", background=even)
             self.tree.tag_configure(f"{kind}1", background=odd)
@@ -217,31 +230,345 @@ class App(Root):
         tbox.columnconfigure(0, weight=1)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
-        form = ttk.LabelFrame(right, text=" ตรวจสอบ / แก้ไขหน้าที่เลือก ", padding=10)
-        form.pack(fill="x")
-        self.vars, self.entries = {}, {}
-        for i, k in enumerate(FIELD_KEYS):
-            tk.Label(form, bg=COLORS[k], width=2).grid(row=i, column=0, sticky="ns", pady=3)
-            ttk.Label(form, text=LABELS[k], font=self.data_font).grid(row=i, column=1, sticky="w", padx=(6, 10))
-            v = tk.StringVar()
-            e = ttk.Entry(form, textvariable=v, font=self.entry_font)
-            e.grid(row=i, column=2, sticky="ew", pady=3)
-            e.bind("<Return>", lambda ev: self.save())
-            e.bind("<FocusIn>", lambda ev, k=k: self._on_field_focus(k))
-            self.vars[k], self.entries[k] = v, e
-        form.columnconfigure(2, weight=1)
-        self.info = tk.StringVar(value="")
-        ttk.Label(form, textvariable=self.info, foreground="#555555", font=self.data_font).grid(
-            row=len(FIELD_KEYS), column=0, columnspan=3, sticky="w", pady=(6, 4))
-        btns = ttk.Frame(form)
-        btns.grid(row=len(FIELD_KEYS) + 1, column=0, columnspan=3, sticky="ew")
-        self.btn_save = ttk.Button(btns, text="✔ บันทึก (Enter)", command=self.save)
-        self.btn_save.pack(side="left")
-        self.btn_save_next = ttk.Button(btns, text="บันทึกแล้วไปหน้าถัดไป ▶", command=self.save_next)
-        self.btn_save_next.pack(side="left", padx=6)
-        self.btn_revert = ttk.Button(btns, text="↺ คืนค่าที่ OCR อ่านได้", command=self.revert)
-        self.btn_revert.pack(side="right")
+        self.tab_custom = ttk.Frame(self.rpane, padding=(2, 6))
+        self.rpane.add(self.tab_custom, weight=2)
+        self._build_custom_tab(self.tab_custom)
         self._set_form_state(False)
+
+    def _build_custom_tab(self, tab):
+        ttk.Label(tab, wraplength=520, justify="left", foreground="#555555", font=self.data_font,
+                  text="1) กดปุ่ม \"✚ กวาดพื้นที่เพิ่มช่องข้อมูล\" ด้านซ้าย แล้วลากเมาส์ครอบข้อความบนภาพ PDF\n"
+                       "2) พิมพ์หัวข้อของช่อง (ชื่อคอลัมน์ใน Excel)   3) กด \"บันทึกตัวกรอง\" เพื่อใช้กับ PDF ครั้งต่อไป\n"
+                       "ทุกช่องกำหนดเองทั้งหมด ใช้ได้กับ PDF แบบใดก็ได้ที่ตำแหน่งข้อมูลเหมือนกันทุกหน้า"
+                  ).pack(anchor="w", pady=(0, 6))
+        holder = ttk.Frame(tab)
+        holder.pack(fill="both", expand=True)
+        bg = self.style.lookup("TFrame", "background") or self.cget("bg")
+        self.ccanvas = tk.Canvas(holder, height=90, highlightthickness=0, bg=bg)
+        cs = ttk.Scrollbar(holder, orient="vertical", command=self.ccanvas.yview)
+        self.ccanvas.configure(yscrollcommand=cs.set)
+        self.crow_frame = ttk.Frame(self.ccanvas)
+        win = self.ccanvas.create_window((0, 0), window=self.crow_frame, anchor="nw")
+        self.crow_frame.bind("<Configure>", lambda e: self.ccanvas.configure(scrollregion=self.ccanvas.bbox("all")))
+        self.ccanvas.bind("<Configure>", lambda e: self.ccanvas.itemconfigure(win, width=e.width))
+        self.ccanvas.pack(side="left", fill="both", expand=True)
+        cs.pack(side="right", fill="y")
+
+        pbtns = ttk.Frame(tab)
+        pbtns.pack(fill="x", pady=(8, 0))
+        self.btn_save = ttk.Button(pbtns, text="✔ บันทึกค่า (Enter)", command=self.save)
+        self.btn_save.pack(side="left")
+        self.btn_save_next = ttk.Button(pbtns, text="บันทึกแล้วไปหน้าถัดไป ▶", command=self.save_next)
+        self.btn_save_next.pack(side="left", padx=6)
+        self.btn_revert = ttk.Button(pbtns, text="↺ คืนค่าที่ OCR อ่านได้", command=self.revert)
+        self.btn_revert.pack(side="right")
+        self.info = tk.StringVar(value="")
+        ttk.Label(tab, textvariable=self.info, foreground="#555555", font=self.data_font).pack(anchor="w", pady=(4, 0))
+        ttk.Separator(tab).pack(fill="x", pady=6)
+        btns = ttk.Frame(tab)
+        btns.pack(fill="x")
+        self.btn_fsave = ttk.Button(btns, text="💾 บันทึกตัวกรอง", style="Big.TButton", command=self.save_filters)
+        self.btn_fsave.pack(side="left")
+        ttk.Button(btns, text="↻ กวาดพื้นที่ใหม่", command=self.redraw_selected).pack(side="left", padx=6)
+        ttk.Button(btns, text="🗑 ลบที่เลือก", command=self.delete_selected).pack(side="left")
+        ttk.Button(btns, text="🗑 ล้างทั้งหมด", command=self.clear_all).pack(side="left", padx=6)
+        self.filter_state = tk.StringVar(value="")
+        ttk.Label(tab, textvariable=self.filter_state, font=(FONT, 10, "bold")).pack(anchor="w", pady=(6, 0))
+        ttk.Label(tab, text=f"เก็บในเครื่องนี้: {FILTERS}", foreground="#888888",
+                  font=(FONT, 8), wraplength=520).pack(anchor="w")
+
+    # ================= ช่องที่กำหนดเอง : โหลด/บันทึกตัวกรอง =================
+    def _load_filters(self):
+        try:
+            data = json.loads(FILTERS.read_text(encoding="utf8"))
+            out, seen = [], set()
+            for f in data.get("fields", []):
+                box = [float(v) for v in f["box"]]
+                fid = str(f["id"])
+                if len(box) != 4 or fid in seen or not all(0.0 <= v <= 1.0 for v in box) or box[2] <= 0 or box[3] <= 0:
+                    continue
+                seen.add(fid)
+                out.append({"id": fid, "title": str(f.get("title") or "").strip() or f"ช่องที่ {len(out) + 1}",
+                            "box": box, "color": str(f.get("color") or CUSTOM_COLORS[len(out) % len(CUSTOM_COLORS)])})
+            return out
+        except Exception:  # noqa  ไม่มีไฟล์/ไฟล์เสีย -> เริ่มจากไม่มีตัวกรอง
+            return []
+
+    def _validate_titles(self):
+        for f in self.custom:
+            if not f["title"].strip():
+                cv = self.cvars.get(f["id"])
+                messagebox.showwarning("ยังไม่ได้ตั้งหัวข้อ", "กรุณากรอกหัวข้อให้ครบทุกช่องก่อน")
+                if cv:
+                    cv["title_entry"].focus_set()
+                return False
+        return True
+
+    def save_filters(self):
+        """บันทึกตัวกรองทั้งชุด (หัวข้อ + พื้นที่ที่กวาด) ลงไฟล์ในเครื่อง ใช้กับ PDF ครั้งต่อไป"""
+        if not self._validate_titles():
+            return False
+        data = {"version": 1, "fields": [{"id": f["id"], "title": f["title"].strip(), "box": f["box"],
+                                          "color": f["color"]} for f in self.custom]}
+        try:
+            FILTERS.parent.mkdir(parents=True, exist_ok=True)
+            tmp = FILTERS.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf8")
+            os.replace(tmp, FILTERS)
+        except Exception as e:  # noqa
+            messagebox.showerror("บันทึกตัวกรองไม่ได้", f"{FILTERS}\n\n{e}")
+            return False
+        self.filters_dirty = False
+        self._update_filter_state()
+        self.status.set(f"บันทึกตัวกรอง {len(self.custom)} ช่องแล้ว — จะใช้กับ PDF ครั้งต่อไปอัตโนมัติ")
+        return True
+
+    def _update_filter_state(self):
+        n = len(self.custom)
+        if self.filters_dirty:
+            self.filter_state.set(f"● ยังไม่ได้บันทึกตัวกรอง ({n} ช่อง) — กด \"บันทึกตัวกรอง\"")
+        else:
+            self.filter_state.set(f"✓ บันทึกตัวกรองแล้ว ({n} ช่อง)" if n else "ยังไม่มีช่องที่กำหนดเอง")
+
+    # ================= ช่องที่กำหนดเอง : รายการ / กวาดพื้นที่ / ลบ =================
+    def _field(self, fid):
+        return next((f for f in self.custom if f["id"] == fid), None)
+
+    def _rebuild_custom_rows(self):
+        for w in self.crow_frame.winfo_children():
+            w.destroy()
+        self.cvars = {}
+        if not self.custom:
+            ttk.Label(self.crow_frame, text="(ยังไม่มีช่อง — กวาดพื้นที่บนภาพ PDF เพื่อเพิ่ม)",
+                      foreground="#888888").pack(anchor="w", padx=4, pady=8)
+        else:
+            hdr = ttk.Frame(self.crow_frame)
+            hdr.pack(fill="x")
+            ttk.Label(hdr, text="", width=3).pack(side="left", padx=(6, 4))
+            ttk.Label(hdr, text="หัวข้อ (ชื่อคอลัมน์)").pack(side="left")
+            grip = tk.Label(hdr, text="⋮ ลากปรับความกว้าง ⋮", cursor="sb_h_double_arrow", fg="#1f4e78",
+                            bg="#dbe7f5", font=(FONT, 9))
+            grip.pack(side="left", padx=8)
+            grip.bind("<ButtonPress-1>", self._grip_start)
+            grip.bind("<B1-Motion>", self._grip_drag)
+            ttk.Label(hdr, text="ค่าที่อ่านได้ (หน้านี้)").pack(side="left", padx=(6, 0))
+        neutral = self.cget("bg")
+        for f in self.custom:
+            fid = f["id"]
+            row = tk.Frame(self.crow_frame, highlightthickness=2,
+                           highlightbackground=SELECT_ROW_BG if fid == self.sel_custom else neutral)
+            row.pack(fill="x", pady=1)
+            sw = tk.Label(row, bg=f["color"], width=2, cursor="hand2")
+            sw.pack(side="left", padx=(4, 4), fill="y")
+            tv, vv = tk.StringVar(value=f["title"]), tk.StringVar()
+            te = ttk.Entry(row, textvariable=tv, font=self.entry_font, width=self.title_w)
+            te.pack(side="left")
+            ve = ttk.Entry(row, textvariable=vv, font=self.entry_font)
+            ve.pack(side="left", fill="x", expand=True, padx=(6, 2))
+            mk = tk.Label(row, text="", width=3, font=(FONT, 11, "bold"))
+            mk.pack(side="left", padx=(0, 4))
+            tv.trace_add("write", lambda *a, fid=fid, tv=tv: self._on_title_change(fid, tv.get()))
+            sw.bind("<Button-1>", lambda e, fid=fid: self._select_custom(fid))
+            for w in (te, ve):
+                w.bind("<FocusIn>", lambda e, fid=fid: self._select_custom(fid))
+            te.bind("<Return>", lambda e: self.save_filters())
+            ve.bind("<Return>", lambda e: self.save())
+            self.cvars[fid] = {"row": row, "title": tv, "value": vv, "swatch": sw,
+                               "title_entry": te, "value_entry": ve, "mark": mk}
+        self._update_filter_state()
+
+    def _grip_start(self, e):
+        self._grip0 = (e.x_root, self.title_w)
+
+    def _grip_drag(self, e):
+        """ลากแถบหัวตาราง: ปรับความกว้างช่องหัวข้อของ "ทุกช่อง" พร้อมกัน (ช่องค่าที่อ่านได้ยืดตามอัตโนมัติ)"""
+        x0, w0 = self._grip0
+        cw = max(self.entry_font.measure("0"), 1)
+        self.title_w = max(8, min(60, w0 + int((e.x_root - x0) / cw)))
+        for cv in self.cvars.values():
+            cv["title_entry"].config(width=self.title_w)
+
+    def _setup_columns(self):
+        """คอลัมน์ตาราง = ไฟล์, หน้า, ช่องมาตรฐาน, ช่องที่กำหนดเอง, สถานะ"""
+        cols = ["file", "page"] + [f["id"] for f in self.custom] + ["state"]
+        self.tree["displaycolumns"] = "#all"     # ต้องรีเซ็ตก่อน ไม่งั้น Tk ฟ้องคอลัมน์เก่าที่เพิ่งถูกลบ
+        self.tree["columns"] = cols
+        fixed = {"file": ("ชื่อไฟล์", 120, "w"), "page": ("หน้า", 44, "center"), "state": ("สถานะ", 110, "w")}
+        titles = {f["id"]: f["title"] for f in self.custom}
+        for c in cols:
+            text, width, anchor = fixed.get(c, (titles.get(c, ""), 110, "w"))
+            self.tree.heading(c, text=text)
+            self.tree.column(c, width=width, minwidth=40, anchor=anchor, stretch=c == "file")
+        for iid in self.tree.get_children():
+            self._refresh_row(iid)
+
+    def _custom_changed(self):
+        """เรียกหลังเพิ่ม/ลบ/กวาดใหม่: อัปเดตรายการ ตาราง ภาพ และสถานะ 'ยังไม่ได้บันทึก'"""
+        self.filters_dirty = True
+        self._rebuild_custom_rows()
+        self._setup_columns()
+        self._load_form(self.items.get(self.cur))
+        self.render_canvas()
+        if self.items:
+            self.dirty = True
+
+    def _on_title_change(self, fid, text):
+        f = self._field(fid)
+        if f is None or f["title"] == text:
+            return
+        f["title"] = text
+        self.filters_dirty = True
+        self._update_filter_state()
+        if fid in self.tree["columns"]:
+            self.tree.heading(fid, text=text)
+        if self._title_job:
+            self.after_cancel(self._title_job)
+        self._title_job = self.after(250, self.render_canvas)
+
+    def _select_custom(self, fid, scroll=True):
+        if fid == self.sel_custom and not scroll:
+            return
+        self.sel_custom = fid
+        neutral = self.cget("bg")
+        for i, cv in self.cvars.items():
+            cv["row"].config(highlightbackground=SELECT_ROW_BG if i == fid else neutral)
+        self.render_canvas(scroll_to=fid if scroll else None)
+
+    def _on_draw_toggle(self):
+        if self.draw_mode.get() and self._geom is None:
+            self.draw_mode.set(False)
+            messagebox.showinfo("ยังไม่มีภาพ PDF", "กรุณาเปิดไฟล์ PDF ก่อน แล้วจึงกวาดพื้นที่")
+            return
+        on = self.draw_mode.get()
+        self.canvas.config(cursor="crosshair" if on else "")
+        if on:
+            f = self._field(self.draw_target) if self.draw_target else None
+            self.draw_hint.set(f"ลากเมาส์ครอบข้อความ เพื่อกวาดพื้นที่ใหม่ให้ \"{f['title']}\" (Esc = ยกเลิก)" if f
+                               else "โหมดกวาดพื้นที่: ลากเมาส์ครอบข้อความบนภาพ (Esc = ออก)")
+        else:
+            self.draw_hint.set("")
+            self.draw_target = None
+
+    def _exit_draw(self):
+        if self.draw_mode.get():
+            self.draw_mode.set(False)
+            self._on_draw_toggle()
+
+    def _on_press(self, e):
+        if self.draw_mode.get():
+            self._drag0 = (self.canvas.canvasx(e.x), self.canvas.canvasy(e.y))
+            self._drag_id = None
+        else:
+            self.canvas.scan_mark(e.x, e.y)     # ไม่ใช่โหมดกวาด: ลากเพื่อเลื่อนภาพ
+
+    def _on_drag(self, e):
+        if not self.draw_mode.get():
+            self.canvas.scan_dragto(e.x, e.y, gain=1)
+            return
+        if self._drag0 is None:
+            return
+        x0, y0 = self._drag0
+        x1, y1 = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y)
+        if self._drag_id is None:
+            self._drag_id = self.canvas.create_rectangle(x0, y0, x1, y1, outline="#ff1744", width=2, dash=(5, 3))
+        else:
+            self.canvas.coords(self._drag_id, x0, y0, x1, y1)
+
+    def _on_release(self, e):
+        if not self.draw_mode.get() or self._drag0 is None:
+            return
+        x0, y0 = self._drag0
+        x1, y1 = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y)
+        self._drag0 = None
+        if self._drag_id is not None:
+            self.canvas.delete(self._drag_id)
+            self._drag_id = None
+        if self._geom is None or abs(x1 - x0) < MIN_DRAG or abs(y1 - y0) < MIN_DRAG:
+            return                                  # ลากสั้นเกินไป = คลิกเฉยๆ
+        gx, gy, dw, dh = self._geom
+
+        def clamp(v):
+            return min(max(v, 0.0), 1.0)
+        nx0, nx1 = clamp((min(x0, x1) - gx) / dw), clamp((max(x0, x1) - gx) / dw)
+        ny0, ny1 = clamp((min(y0, y1) - gy) / dh), clamp((max(y0, y1) - gy) / dh)
+        if nx1 - nx0 < 0.004 or ny1 - ny0 < 0.004:
+            return
+        self._add_field([nx0, ny0, nx1 - nx0, ny1 - ny0])
+
+    def _add_field(self, box):
+        """เพิ่มช่องใหม่จากพื้นที่ที่กวาด (หรือแทนที่พื้นที่ของช่องที่เลือกไว้เมื่อ 'กวาดพื้นที่ใหม่')"""
+        if self.draw_target and self._field(self.draw_target):
+            f = self._field(self.draw_target)
+            f["box"] = box
+            for it in self.items.values():          # ค่าเดิมของพื้นที่เก่าไม่ถูกต้องแล้ว -> อ่านใหม่
+                if it["r"]:
+                    it["r"].get("custom", {}).pop(f["id"], None)
+                    it["r"].get("_custom_orig", {}).pop(f["id"], None)
+                    it["r"].get("_used", {}).pop(f["id"], None)
+            self._exit_draw()
+        else:
+            used = {f["color"] for f in self.custom}
+            color = next((c for c in CUSTOM_COLORS if c not in used), CUSTOM_COLORS[len(self.custom) % len(CUSTOM_COLORS)])
+            n = len(self.custom) + 1
+            titles = {f["title"] for f in self.custom}
+            while f"ช่องที่ {n}" in titles:
+                n += 1
+            f = {"id": "c_" + uuid.uuid4().hex[:8], "title": f"ช่องที่ {n}", "box": box, "color": color}
+            self.custom.append(f)
+        self.sel_custom = f["id"]
+        self._custom_changed()
+        te = self.cvars[f["id"]]["title_entry"]
+        te.focus_set()
+        te.select_range(0, "end")
+        self.status.set("เพิ่มช่องแล้ว — พิมพ์หัวข้อ แล้วกด \"บันทึกตัวกรอง\"" + (
+            " (ค่าจะอ่านเมื่อ OCR หลักเสร็จ)" if self.busy else ""))
+        self._maybe_sweep()
+
+    def redraw_selected(self):
+        f = self._field(self.sel_custom)
+        if f is None:
+            messagebox.showinfo("เลือกช่องก่อน", "คลิกเลือกช่องในรายการก่อน แล้วกด \"กวาดพื้นที่ใหม่\"")
+            return
+        if self._geom is None:
+            messagebox.showinfo("ยังไม่มีภาพ PDF", "กรุณาเปิดไฟล์ PDF ก่อน")
+            return
+        self.draw_target = f["id"]
+        self.draw_mode.set(True)
+        self._on_draw_toggle()
+
+    def delete_selected(self):
+        """ลบช่องที่เลือก: ลบกรอบพื้นที่บนภาพ PDF + คอลัมน์ในตาราง/Excel + ค่าที่อ่านได้ของช่องนั้น"""
+        f = self._field(self.sel_custom)
+        if f is None:
+            messagebox.showinfo("เลือกช่องก่อน", "คลิกเลือกช่องในรายการ (หรือคลิกกรอบเส้นประบนภาพ) ก่อน แล้วกด \"ลบที่เลือก\"")
+            return
+        self._remove_field(f)
+        self.status.set(f"ลบช่อง \"{f['title']}\" และเคลียร์พื้นที่บนภาพแล้ว (กด \"บันทึกตัวกรอง\" เพื่อยืนยันถาวร)")
+
+    def clear_all(self):
+        if not self.custom:
+            return
+        if not messagebox.askyesno("ล้างทั้งหมด", f"ลบช่องที่กำหนดเองทั้ง {len(self.custom)} ช่อง "
+                                                    "และเคลียร์พื้นที่ทั้งหมดบนภาพ PDF หรือไม่?"):
+            return
+        for f in list(self.custom):
+            self._remove_field(f, refresh=False)
+        self._custom_changed()
+        self.status.set("ล้างช่องที่กำหนดเองทั้งหมดแล้ว (กด \"บันทึกตัวกรอง\" เพื่อยืนยันถาวร)")
+
+    def _remove_field(self, f, refresh=True):
+        self.custom.remove(f)
+        for it in self.items.values():
+            if it["r"]:
+                it["r"].get("custom", {}).pop(f["id"], None)
+                it["r"].get("_custom_orig", {}).pop(f["id"], None)
+                it["r"]["_edited"] = self._is_edited(it)
+        if self.sel_custom == f["id"]:
+            self.sel_custom = None
+        if self.draw_target == f["id"]:
+            self._exit_draw()
+        if refresh:
+            self._custom_changed()
 
     # ================= เปิดไฟล์ / OCR =================
     def choose(self):
@@ -256,7 +583,7 @@ class App(Root):
         if not files:
             messagebox.showwarning("ไฟล์ไม่ถูกต้อง", "กรุณาวางไฟล์ .pdf เท่านั้น")
         elif self.busy:
-            messagebox.showinfo("กำลังทำงาน", "รอให้ OCR ชุดปัจจุบันเสร็จ หรือกด \"หยุด OCR\" ก่อน")
+            messagebox.showinfo("กำลังทำงาน", "รอให้ OCR ชุดปัจจุบันเสร็จ หรือกด \"หยุด\" ก่อน")
         elif self._confirm_discard():
             self.start(files)
 
@@ -266,21 +593,33 @@ class App(Root):
         return messagebox.askyesno("ยังไม่ได้ Export",
                                    f"ข้อมูลชุดปัจจุบันยังไม่ได้ Export เป็น Excel\nต้องการ{action}และทิ้งข้อมูลเดิมหรือไม่?")
 
+    def _set_running(self, running):
+        self.busy = running
+        self.btn_open.config(state="disabled" if running else "normal")
+        self.btn_stop.config(state="normal" if running else "disabled")
+        if running:
+            for b in (self.btn_export, self.btn_xlsx, self.btn_folder):
+                b.config(state="disabled")
+        else:
+            if any(it["r"] is not None for it in self.items.values()):
+                self.btn_export.config(state="normal")
+            if self.last_xlsx:
+                self.btn_xlsx.config(state="normal")
+                self.btn_folder.config(state="normal")
+
     def start(self, files):
+        self._exit_draw()
         self.files = files
         self.items.clear()
         self.tree.delete(*self.tree.get_children())
-        self.cur, self.focus_field, self.form_loaded = None, None, {}
+        self.cur, self.form_loaded, self.form_loaded_custom = None, {}, {}
         self._img_cache = (None, None, None)
         self.dirty, self.last_xlsx, self._hover = False, None, None
         self.btn_xlsx.config(text="📄 เปิดไฟล์ Excel")
         self._load_form(None)
         self.render_canvas()
-        self.busy, self.cancel = True, False
-        self.btn_open.config(state="disabled")
-        self.btn_stop.config(state="normal")
-        for b in (self.btn_export, self.btn_xlsx, self.btn_folder):
-            b.config(state="disabled")
+        self.cancel = False
+        self._set_running(True)
         self.progress.config(value=0, maximum=1)
         threading.Thread(target=self._work, args=(files,), daemon=True).start()
 
@@ -288,8 +627,20 @@ class App(Root):
         self.cancel = True
         self.status.set("กำลังหยุด… (รอหน้าปัจจุบันเสร็จ)")
 
+    def _ref_shapes(self):
+        """รูปแบบค่าของหน้าแรก (ต้นแบบ) {id ช่อง: shape} จากค่าปัจจุบัน รวมที่ผู้ใช้แก้แล้ว"""
+        kids = self.tree.get_children()
+        it = self.items.get(kids[0]) if kids else None
+        if not it or it["r"] is None:
+            return {}
+        cv = it["r"].get("custom") or {}
+        return {f["id"]: core.shape(cv[f["id"]]) for f in self.custom if str(cv.get(f["id"], "")).strip()}
+
+    def _snapshot_custom(self):
+        return {f["id"]: tuple(f["box"]) for f in list(self.custom)}
+
     def _work(self, files):
-        """เธรดแยก: (1) เรนเดอร์ภาพตัวอย่างทุกหน้าให้ดูได้ทันที (2) OCR ทีละหน้า"""
+        """เธรดแยก: (1) เรนเดอร์ภาพตัวอย่างทุกหน้าให้ดูได้ทันที (2) OCR ทีละหน้า + อ่านช่องที่กำหนดเอง"""
         q = self.q
         pages = []
         q.put(("status", "กำลังเปิด PDF…"))
@@ -305,13 +656,15 @@ class App(Root):
             q.put(("end", False, 0))
             return
         try:
-            q.put(("status", "กำลังโหลดโมเดล OCR…"))
-            core.get_engine()
+            if self.custom:
+                q.put(("status", "กำลังโหลดโมเดล OCR…"))
+                core.get_engine()
         except Exception as e:  # noqa
             q.put(("error", f"โหลดโมเดล OCR ไม่ได้: {e}"))
             q.put(("end", False, 0))
             return
         done = 0
+        ref, ref_img = {}, None
         for fi, f in enumerate(files):
             if self.cancel:
                 break
@@ -320,15 +673,109 @@ class App(Root):
                 for page, n, img in core.render_pages(f):
                     if self.cancel:
                         break
-                    q.put(("status", f"กำลัง OCR {name} หน้า {page}/{n}"))
-                    r = core.parse_page(core.ocr_image(img))
-                    r["file"] = name
+                    q.put(("status", f"กำลังอ่านพื้นที่ที่กวาดไว้ {name} หน้า {page}/{n}"))
+                    r = {"file": name}
+                    snap = self._snapshot_custom()          # ช่องที่กำหนดเอง ณ ตอนนี้
+                    first = ref_img is None
+                    shift = (0.0, 0.0) if first else core.estimate_shift(ref_img, img)
+                    if snap:
+                        r["custom"], r["_adjusted"], r["_used"] = core.read_regions_checked(
+                            img, list(snap.items()), ref, shift, None if first else ref_img)
+                    else:
+                        r["custom"], r["_adjusted"], r["_used"] = {}, set(), {}
+                    if first:           # หน้าแรก = ต้นแบบ: จำรูปแบบค่าและภาพไว้เทียบ/จัดกรอบทุกหน้าถัดไป
+                        ref_img = img
+                        ref = {i: core.shape(v) for i, v in r["custom"].items() if str(v).strip()}
                     done += 1
-                    q.put(("result", f"{fi}:{page}", r))
+                    q.put(("result", f"{fi}:{page}", r, snap))
                     q.put(("prog", done, len(pages)))
             except Exception as e:  # noqa
                 q.put(("error", f"{name}: {e}"))
         q.put(("end", self.cancel, done))
+
+    # ---- อ่านช่องที่กำหนดเองให้หน้าที่ยังไม่มีค่า (เช่น เพิ่มช่องใหม่หลัง OCR เสร็จแล้ว) ----
+    def _maybe_sweep(self):
+        if self.busy or not self.items or not self.custom:
+            return
+        ids = self._snapshot_custom()
+        need = []
+        for iid, it in self.items.items():
+            r = it["r"]
+            if r is None:
+                continue
+            have = r.setdefault("custom", {})
+            miss = [(i, b) for i, b in ids.items() if i not in have]
+            if miss:
+                need.append((iid, it["path"], it["page"], miss))
+        if not need:
+            return
+        ref = self._ref_shapes()
+        need.sort(key=lambda n: (n[0] != self.cur))         # หน้าที่กำลังดูอยู่ก่อน
+        kids = self.tree.get_children()
+        f0 = self.items[kids[0]]
+        first_src = (kids[0], f0["path"], f0["page"])       # หน้าแรก = ต้นแบบสำหรับจัดกรอบ
+        need = [n + (ref,) for n in need]
+        self.cancel = False
+        self._set_running(True)
+        self.progress.config(value=0, maximum=len(need))
+        threading.Thread(target=self._sweep, args=(need, first_src), daemon=True).start()
+
+    def _sweep(self, need, first_src):
+        q = self.q
+        pr = core.PageRenderer()
+        done, ok = 0, True
+        try:
+            q.put(("status", "กำลังโหลดโมเดล OCR…"))
+            core.get_engine()
+            ref_img = pr.render(first_src[1], first_src[2])
+            for iid, path, page, miss, ref in need:
+                if self.cancel:
+                    break
+                q.put(("status", f"กำลังอ่านช่องที่กำหนดเอง… หน้า {page} ({done + 1}/{len(need)})"))
+                try:
+                    img = pr.render(path, page)
+                    if iid == first_src[0]:
+                        vals, adj, used = core.read_regions_checked(img, miss, ref)
+                    else:
+                        vals, adj, used = core.read_regions_checked(
+                            img, miss, ref, core.estimate_shift(ref_img, img), ref_img)
+                    q.put(("custom", iid, vals, dict(miss), adj, used))
+                except Exception as e:  # noqa
+                    ok = False
+                    q.put(("error", f"อ่านหน้า {page} ไม่ได้: {e}"))
+                    break
+                done += 1
+                q.put(("prog", done, len(need)))
+        except Exception as e:  # noqa
+            ok = False
+            q.put(("error", f"อ่านช่องที่กำหนดเองไม่ได้: {e}"))
+        finally:
+            pr.close()
+        q.put(("sweepend", self.cancel or not ok, done))   # ผิดพลาด = ไม่วนอ่านซ้ำอัตโนมัติ
+
+    def _apply_custom(self, iid, vals, snap, adjusted=(), used=None):
+        """ใส่ค่าที่อ่านได้ให้ช่องที่ยังมีอยู่และพื้นที่ยังเหมือนตอนอ่าน (กันค่าเก่าของช่องที่เพิ่งกวาดใหม่/ลบ)"""
+        it = self.items.get(iid)
+        if it is None or it["r"] is None:
+            return
+        r = it["r"]
+        cur_boxes = self._snapshot_custom()
+        ok = {i: t for i, t in vals.items() if i in cur_boxes and cur_boxes[i] == snap.get(i)}
+        r.setdefault("custom", {}).update(ok)
+        r.setdefault("_used", {}).update({i: b for i, b in (used or {}).items() if i in ok})
+        adj = r.setdefault("_adjusted", set())
+        adj.difference_update(ok)
+        adj.update(i for i in adjusted if i in ok)
+        r.setdefault("_custom_orig", {}).update(ok)
+        self._refresh_row(iid)
+        if it["idx"] == 0:
+            self._refresh_all_rows()
+        if iid == self.cur:
+            for i, t in ok.items():
+                cv = self.cvars.get(i)
+                if cv and not cv["value"].get().strip():   # ไม่ทับสิ่งที่ผู้ใช้กำลังพิมพ์
+                    cv["value"].set(t)
+                    self.form_loaded_custom[i] = t
 
     def _poll(self):
         try:
@@ -345,15 +792,26 @@ class App(Root):
                     if self.cur is None:
                         self.select(iid)
                 elif kind == "result":
-                    _, iid, r = m
+                    _, iid, r, snap = m
                     it = self.items.get(iid)
                     if it is None:
                         continue
+                    r["_edited"] = False
                     it["r"] = r
-                    it["orig"] = {k: r[k] for k in FIELD_KEYS}
+                    it["orig"] = {}
+                    cur_boxes = self._snapshot_custom()
+                    r["custom"] = {i: t for i, t in r.get("custom", {}).items()
+                                   if i in cur_boxes and cur_boxes[i] == snap.get(i)}
+                    r["_adjusted"] = {i for i in r.get("_adjusted", ()) if i in r["custom"]}
+                    r["_used"] = {i: b for i, b in r.get("_used", {}).items() if i in r["custom"]}
+                    r["_custom_orig"] = dict(r["custom"])
                     self._refresh_row(iid)
+                    if self.items[iid]["idx"] == 0:         # หน้าแรกเสร็จ -> ตรวจหน้าอื่นที่อ่านไปแล้วด้วย
+                        self._refresh_all_rows()
                     if iid == self.cur:
                         self.show_item(iid)
+                elif kind == "custom":
+                    self._apply_custom(m[1], m[2], m[3], m[4], m[5])
                 elif kind == "prog":
                     self.progress.config(maximum=m[2], value=m[1])
                 elif kind == "error":
@@ -361,41 +819,98 @@ class App(Root):
                     messagebox.showerror("เกิดข้อผิดพลาด", m[1])
                 elif kind == "end":
                     self._finish(cancelled=m[1], done=m[2])
+                elif kind == "sweepend":
+                    self._finish_sweep(cancelled=m[1], done=m[2])
         except queue.Empty:
             pass
         self.after(80, self._poll)
 
     def _finish(self, cancelled, done):
-        self.busy = False
-        self.btn_open.config(state="normal")
-        self.btn_stop.config(state="disabled")
+        self._set_running(False)
         if done:
             self.dirty = True
-            self.btn_export.config(state="normal")
-        warn = sum(1 for it in self.items.values() if it["r"] and self._missing(it["r"]))
-        msg = f"OCR {'หยุดแล้ว' if cancelled else 'เสร็จแล้ว'} {done}/{len(self.items)} หน้า"
+        warn = sum(1 for i, it in self.items.items() if it["r"] and self._missing(it["r"], i))
+        msg = f"อ่านข้อมูล {'หยุดแล้ว' if cancelled else 'เสร็จแล้ว'} {done}/{len(self.items)} หน้า"
         if warn:
             msg += f" — มี {warn} หน้าที่ข้อมูลไม่ครบ (แถวสีเหลือง)"
-        self.status.set(msg + " — ตรวจสอบแล้วกด Export Excel")
+        if not self.custom:
+            msg = "ยังไม่มีช่องข้อมูล — กด \"✚ กวาดพื้นที่เพิ่มช่องข้อมูล\" แล้วลากครอบข้อความบนภาพ"
+        self.status.set(msg if not self.custom else msg + " — ตรวจสอบแล้วกด Export Excel")
+        if not cancelled:
+            self.after(50, self._maybe_sweep)           # ช่องที่เพิ่มระหว่าง OCR ให้อ่านต่อ
+
+    def _finish_sweep(self, cancelled, done):
+        self._set_running(False)
+        if done:
+            self.dirty = True
+        self.status.set(f"อ่านช่องที่กำหนดเอง {'หยุดแล้ว' if cancelled else 'เสร็จแล้ว'} {done} หน้า"
+                        " — ตรวจสอบแล้วกด Export Excel")
+        if not cancelled:
+            self.after(50, self._maybe_sweep)           # เผื่อมีการกวาดใหม่ระหว่างที่อ่านอยู่
 
     # ================= ตาราง =================
+    def _problems(self, r, first):
+        """{id ช่อง: 'empty' | 'mismatch'} : ว่าง หรือรูปแบบไม่ตรงกับหน้าแรก (ค่าที่ผู้ใช้แก้ด้วยมือถือว่าถูกต้อง)"""
+        cv = r.get("custom") or {}
+        co = r.get("_custom_orig", {})
+        ref = self._ref_shapes()
+        out = {}
+        for f in self.custom:
+            i = f["id"]
+            v = str(cv.get(i, "")).strip()
+            if i not in cv:
+                continue                                # ยังไม่ได้อ่าน
+            if not v:
+                out[i] = "empty"
+            elif not first and i in ref and core.shape(v) != ref[i] and v == str(co.get(i, "")).strip():
+                out[i] = "mismatch"
+        return out
+
+    def _is_first(self, iid):
+        kids = self.tree.get_children()
+        return bool(kids) and kids[0] == iid
+
+    def _missing(self, r, iid=None):
+        """ชื่อช่องที่มีปัญหา (ว่าง/รูปแบบไม่ตรงหน้าแรก) ของหน้านั้น"""
+        pb = self._problems(r, self._is_first(iid) if iid else r is self._first_r())
+        r["_flags"] = {i for i, k in pb.items() if k == "mismatch"}
+        return [f["title"] or "(ไม่มีหัวข้อ)" for f in self.custom if f["id"] in pb]
+
+    def _first_r(self):
+        kids = self.tree.get_children()
+        return self.items[kids[0]]["r"] if kids else None
+
+    def _refresh_all_rows(self):
+        for iid in self.tree.get_children():
+            self._refresh_row(iid)
+
     @staticmethod
-    def _missing(r):
-        return [LABELS[k] for k in FIELD_KEYS if r[k] in ("", None)]
+    def _is_edited(it):
+        r = it["r"]
+        if r is None:
+            return False
+        co = r.get("_custom_orig", {})
+        return any(t != co.get(i, "") for i, t in r.get("custom", {}).items())
 
     def _row_values(self, iid):
         it = self.items[iid]
         r = it["r"]
+        n = len(self.custom)
         if r is None:
-            return [it["file"], it["page"]] + [""] * len(FIELD_KEYS) + ["⏳ รอ OCR"]
-        miss = self._missing(r)
-        if r.get("_edited"):
+            return [it["file"], it["page"]] + [""] * n + ["⏳ รออ่าน"]
+        miss = self._missing(r, iid)
+        if not self.custom:
+            state = "— ยังไม่มีช่อง"
+        elif r.get("_edited"):
             state = "✎ แก้ไขแล้ว" + (f" (ขาด {len(miss)})" if miss else "")
         elif miss:
-            state = f"⚠ ไม่พบ {len(miss)} ช่อง"
+            state = f"⚠ ตรวจสอบ {len(miss)} ช่อง"
+        elif r.get("_adjusted"):
+            state = "↻ ปรับอัตโนมัติ"
         else:
             state = "✔ ครบ"
-        return [it["file"], it["page"]] + [fmt(k, r[k]) for k in FIELD_KEYS] + [state]
+        cv = r.get("custom") or {}
+        return [it["file"], it["page"]] + [cv.get(f["id"], "") for f in self.custom] + [state]
 
     def _row_tags(self, iid):
         """แต่ละแถวมีสีพื้นแค่ tag เดียว: สถานะ + คู่/คี่ (หรือ hover ถ้าเมาส์ชี้อยู่)"""
@@ -403,7 +918,7 @@ class App(Root):
         r = it["r"]
         if r is None:
             kind = "pending"
-        elif self._missing(r):
+        elif self.custom and self._missing(r, iid):
             kind = "warn"
         elif r.get("_edited"):
             kind = "edited"
@@ -467,7 +982,6 @@ class App(Root):
             self.tree.selection_set(self.cur)
             return
         self.cur = sel[0]
-        self.focus_field = None
         self.show_item(self.cur)
 
     def step(self, delta):
@@ -489,24 +1003,40 @@ class App(Root):
     # ================= ฟอร์มแก้ไข =================
     def _set_form_state(self, enabled):
         st = "normal" if enabled else "disabled"
-        for e in self.entries.values():
-            e.config(state=st)
+        for cv in self.cvars.values():
+            cv["value_entry"].config(state=st)
         for b in (self.btn_save, self.btn_save_next, self.btn_revert):
             b.config(state=st)
 
     def _load_form(self, it):
         r = it["r"] if it else None
-        for k in FIELD_KEYS:
-            self.vars[k].set(fmt(k, r[k]) if r else "")
-        self.form_loaded = {k: self.vars[k].get() for k in FIELD_KEYS}
+        cvals = (r.get("custom") or {}) if r else {}
+        for f in self.custom:
+            cv = self.cvars.get(f["id"])
+            if cv:
+                cv["value"].set(cvals.get(f["id"], ""))
+        self.form_loaded_custom = {i: cv["value"].get() for i, cv in self.cvars.items()}
         self._set_form_state(r is not None)
+        pb = self._problems(r, r is self._first_r()) if r else {}
+        for i, cv in self.cvars.items():
+            if i in pb:
+                cv["mark"].config(text="⚠", fg="#c0392b")
+            elif r and i in r.get("_adjusted", ()):
+                cv["mark"].config(text="↻", fg="#d35400")
+            else:
+                cv["mark"].config(text="✔" if r and str(cvals.get(i, "")).strip() else "", fg="#1e8449")
         if it is None:
             self.info.set("")
         elif r is None:
             self.info.set("หน้านี้ยังไม่ได้ OCR — รอสักครู่")
         else:
             miss = self._missing(r)
-            parts = [f"ไม่พบ: {', '.join(miss)} (ช่องที่ไม่พบจะไม่มีกรอบบนภาพ)"] if miss else ["อ่านครบทุกช่อง"]
+            parts = ([f"ตรวจสอบ: {', '.join(miss)} (ว่าง/รูปแบบไม่ตรงหน้าแรก)"] if miss else
+                     ["ตรงกับหน้าแรกทุกช่อง"]) if self.custom else [
+                "ยังไม่มีช่องข้อมูล — กวาดพื้นที่บนภาพเพื่อเพิ่ม"]
+            adj = [f["title"] for f in self.custom if f["id"] in r.get("_adjusted", ())]
+            if adj:
+                parts.append(f"ปรับตำแหน่งอัตโนมัติ (↻): {', '.join(adj)}")
             if r.get("_edited"):
                 parts.append("มีการแก้ไขด้วยมือ")
             self.info.set(" • ".join(parts))
@@ -516,22 +1046,20 @@ class App(Root):
         it = self.items.get(self.cur)
         if not it or it["r"] is None:
             return True
-        vals = {k: self.vars[k].get().strip() for k in FIELD_KEYS}
-        if vals == self.form_loaded:
+        cvals = {i: cv["value"].get().strip() for i, cv in self.cvars.items()}
+        loaded_c = {i: v.strip() for i, v in self.form_loaded_custom.items()}
+        if cvals == loaded_c:
             return True
-        amount = vals["amount"].replace(",", "").replace(" ", "")
-        try:
-            amount = float(amount) if amount else None
-        except ValueError:
-            messagebox.showerror("จำนวนเงินไม่ถูกต้อง", f"\"{vals['amount']}\" ไม่ใช่ตัวเลข\nเช่น 8700 หรือ 8,700.00")
-            self.entries["amount"].focus_set()
-            return False
         r = it["r"]
-        for k in FIELD_KEYS:
-            r[k] = amount if k == "amount" else vals[k]
-        r["_edited"] = any(r[k] != it["orig"][k] for k in FIELD_KEYS)
+        rc = r.setdefault("custom", {})
+        for i, v in cvals.items():       # ไม่เขียนค่าว่างทับช่องที่ยังไม่ได้อ่าน (จะได้ไม่ข้ามการอ่าน)
+            if v != loaded_c.get(i, "") or i in rc:
+                rc[i] = v
+        r["_edited"] = self._is_edited(it)
         self.dirty = True
         self._refresh_row(self.cur)
+        if it["idx"] == 0:
+            self._refresh_all_rows()        # แก้ค่าหน้าแรก = เปลี่ยนต้นแบบ -> ตรวจทุกหน้าใหม่
         self._load_form(it)
         return True
 
@@ -545,17 +1073,13 @@ class App(Root):
 
     def revert(self):
         it = self.items.get(self.cur)
-        if not it or not it["orig"]:
+        if not it or it["r"] is None:
             return
-        it["r"].update(it["orig"])
+        it["r"]["custom"] = dict(it["r"].get("_custom_orig", {}))
         it["r"]["_edited"] = False
         self._refresh_row(self.cur)
         self._load_form(it)
         self.render_canvas()
-
-    def _on_field_focus(self, key):
-        self.focus_field = key
-        self.render_canvas(scroll_to=key)
 
     # ================= ภาพตัวอย่างฝั่งซ้าย =================
     def set_zoom(self, z):
@@ -575,12 +1099,19 @@ class App(Root):
         else:
             self.canvas.yview_scroll(step * 3, "units")
 
+    def _label_box(self, c, x0, y1, text, color, tag):
+        t = c.create_text(x0 + 3, y1 + 1, anchor="nw", text=text, fill="white", font=(FONT, 9, "bold"), tags=tag)
+        bb = c.bbox(t)
+        c.tag_lower(c.create_rectangle(bb[0] - 3, bb[1], bb[2] + 3, bb[3], fill=color, outline="", tags=tag), t)
+
     def render_canvas(self, scroll_to=None):
         c = self.canvas
         c.delete("all")
+        self._drag_id = None
         cw, ch = max(c.winfo_width(), 100), max(c.winfo_height(), 100)
         it = self.items.get(self.cur)
         if it is None:
+            self._geom = None
             c.create_text(cw // 2, ch // 2, text=PLACEHOLDER, fill="white", font=(FONT, 16), justify="center")
             c.configure(scrollregion=(0, 0, cw, ch))
             return
@@ -591,27 +1122,22 @@ class App(Root):
             self._img_cache = (self.cur, dw, ImageTk.PhotoImage(img.resize((dw, dh), Image.BILINEAR)))
         self._photo = self._img_cache[2]
         x_off = max(m, (cw - dw) // 2)
+        self._geom = (x_off, m, dw, dh)
         c.create_rectangle(x_off + 3, m + 3, x_off + dw + 3, m + dh + 3, fill="#5d626b", outline="")
         c.create_image(x_off, m, anchor="nw", image=self._photo)
         target_y = None
-        r = it["r"]
-        if r:
-            for k, (x, y, w, h) in r.get("_boxes", {}).items():
-                if k not in COLORS:
-                    continue
-                x0, y0 = x_off + x * dw - 4, m + y * dh - 4
-                x1, y1 = x_off + (x + w) * dw + 4, m + (y + h) * dh + 4
-                focused = k == self.focus_field
-                tag = f"box_{k}"
-                c.create_rectangle(x0, y0, x1, y1, outline=COLORS[k], width=4 if focused else 2, tags=tag)
-                t = c.create_text(x0 + 3, y0 - 1, anchor="sw", text=LABELS[k], fill="white",
-                                  font=(FONT, 9, "bold"), tags=tag)
-                bb = c.bbox(t)
-                c.tag_lower(c.create_rectangle(bb[0] - 3, bb[1], bb[2] + 3, bb[3], fill=COLORS[k],
-                                               outline="", tags=tag), t)
-                c.tag_bind(tag, "<Button-1>", lambda e, k=k: self.entries[k].focus_set())
-                if k == scroll_to:
-                    target_y = y0
+        # ช่องข้อมูล: กรอบเส้นประ (แสดงทุกหน้า เพราะพื้นที่เดียวกันใช้กับทุกหน้า)
+        for f in self.custom:
+            x, y, w, h = ((it["r"] or {}).get("_used") or {}).get(f["id"]) or f["box"]   # กรอบที่ปรับให้ตรงหน้านี้
+            x0, y0 = x_off + x * dw - 3, m + y * dh - 3
+            x1, y1 = x_off + (x + w) * dw + 3, m + (y + h) * dh + 3
+            sel = f["id"] == self.sel_custom
+            tag = f"cbox_{f['id']}"
+            c.create_rectangle(x0, y0, x1, y1, outline=f["color"], width=4 if sel else 2, dash=(7, 3), tags=tag)
+            self._label_box(c, x0, y1, f["title"] or "(ไม่มีหัวข้อ)", f["color"], tag)
+            c.tag_bind(tag, "<Button-1>", lambda e, fid=f["id"]: (not self.draw_mode.get()) and self._select_custom(fid))
+            if f["id"] == scroll_to:
+                target_y = y0
         total_h = dh + 2 * m
         c.configure(scrollregion=(0, 0, max(cw, dw + 2 * m), total_h))
         if target_y is not None and total_h > ch:
@@ -620,15 +1146,21 @@ class App(Root):
     # ================= Export =================
     def export(self):
         if self.busy:
-            messagebox.showinfo("กำลัง OCR", "รอให้ OCR เสร็จ หรือกด \"หยุด OCR\" ก่อน Export")
+            messagebox.showinfo("กำลังทำงาน", "รอให้ OCR เสร็จ หรือกด \"หยุด\" ก่อน Export")
             return
-        if not self.commit_form():
+        if not self.custom:
+            messagebox.showinfo("ยังไม่มีช่องข้อมูล", "กรุณากวาดพื้นที่เพิ่มช่องข้อมูลอย่างน้อย 1 ช่องก่อน Export")
+            return
+        if not self.commit_form() or not self._validate_titles():
             return
         rows = [(self.items[i]["page"], self.items[i]["r"]) for i in self.tree.get_children()
                 if self.items[i]["r"] is not None]
         if not rows:
             messagebox.showinfo("ไม่มีข้อมูล", "ยังไม่มีหน้าที่ OCR เสร็จ")
             return
+        for i in self.tree.get_children():          # คำนวณธงรูปแบบไม่ตรงให้ทุกหน้าก่อนเขียน Excel
+            if self.items[i]["r"] is not None:
+                self._missing(self.items[i]["r"], i)
         first = Path(self.files[0])
         if len(self.files) == 1:
             name = first.with_suffix(".xlsx").name
@@ -640,7 +1172,7 @@ class App(Root):
         if not path:
             return
         try:
-            core.write_excel(rows, path)
+            core.write_excel_custom(rows, path, [(f["id"], f["title"].strip()) for f in self.custom])
         except PermissionError:
             messagebox.showerror("บันทึกไม่ได้", f"ไฟล์ '{Path(path).name}' เปิดค้างอยู่ใน Excel\nกรุณาปิดไฟล์ก่อนแล้วลองใหม่")
             return
@@ -679,10 +1211,18 @@ class App(Root):
             messagebox.showerror("เปิดไฟล์ไม่ได้", f"{self.last_xlsx}\n\n{e}")
 
     def on_close(self):
-        if self.busy and not messagebox.askyesno("กำลัง OCR", "กำลัง OCR อยู่ ต้องการปิดโปรแกรมหรือไม่?"):
+        if self.busy and not messagebox.askyesno("กำลังทำงาน", "กำลังประมวลผลอยู่ ต้องการปิดโปรแกรมหรือไม่?"):
             return
         if not self.busy and not self._confirm_discard("ปิดโปรแกรม"):
             return
+        if self.filters_dirty:
+            ans = messagebox.askyesnocancel("ตัวกรองยังไม่ได้บันทึก",
+                                            "ช่องที่กำหนดเอง (ตัวกรอง) มีการเปลี่ยนแปลงที่ยังไม่ได้บันทึก\n"
+                                            "ต้องการบันทึกไว้ใช้ครั้งต่อไปก่อนปิดหรือไม่?")
+            if ans is None:
+                return
+            if ans and not self.save_filters():
+                return
         self.cancel = True
         self.destroy()
 
